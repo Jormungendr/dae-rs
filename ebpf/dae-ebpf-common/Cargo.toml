@@ -1,0 +1,9 @@
+[package]
+name = "dae-ebpf-common"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytemuck = { workspace = true }
+dae-abi = { workspace = true }

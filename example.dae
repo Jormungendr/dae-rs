@@ -1,0 +1,62 @@
+# dae-rs modern Linux >= 6.6 LTS example configuration (AnyTLS + Hysteria2)
+global {
+    tproxy_port: 12345
+    log_level: info
+    wan_interface: auto
+    dial_mode: domain
+    allow_insecure: false
+    sniffing_timeout: 30ms
+    auto_sniff_punt: true
+    mptcp: false
+    lan_xdp_accel: false
+    bandwidth_max_tx: '200 mbps'
+    bandwidth_max_rx: '1 gbps'
+}
+
+api {
+    enabled: true
+    listen: '127.0.0.1:9527'
+    allow_anonymous_loopback: true
+    direct_stats: true
+}
+
+node {
+    hk_anytls: 'anytls://replace-with-password@hk.edge.example.com:443/?sni=hk.edge.example.com&tls_fragment=true'
+    jp_hy2: 'hysteria2://replace-with-token@jp.edge.example.com:443/?sni=jp.edge.example.com&obfs=salamander&obfs-password=salamander-psk&upmbps=200&downmbps=1000&cc_override=bbr3'
+}
+
+group {
+    fast_edge {
+        filter: name(keyword: 'hk') [add_latency: -15ms]
+        filter: name(keyword: 'jp')
+        policy: min_moving_avg
+    }
+}
+
+dns {
+    ipversion_prefer: 4
+    optimistic_cache: true
+    upstream {
+        alidns: 'udp://223.5.5.5:53'
+        cloudflare_doh: 'https://cloudflare-dns.com/dns-query'
+    }
+    routing {
+        request {
+            qname(suffix: cn) -> alidns
+            fallback: cloudflare_doh
+        }
+        response {
+            upstream(alidns) && ip(geoip:private) -> cloudflare_doh
+            fallback: accept
+        }
+    }
+}
+
+routing {
+    pname(NetworkManager, systemd-resolved) -> must_direct
+    dip(224.0.0.0/3, 'ff00::/8') -> direct
+    dip(geoip:private) -> direct
+    l4proto(udp) && dport(443) && domain(suffix: googlevideo.com) -> block
+    domain(suffix: google.com, suffix: github.com, keyword: openai) -> fast_edge
+    fallback: direct
+}

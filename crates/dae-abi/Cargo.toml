@@ -1,0 +1,18 @@
+[package]
+name = "dae-abi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+# Dual-licensed so kernel eBPF programs (GPL-compatible) and AGPL-3.0 userspace share one ABI crate.
+license = "MIT OR GPL-2.0-only"
+
+[features]
+default = []
+aya-pod = ["dep:aya"]
+
+[dependencies]
+bytemuck = { workspace = true }
+aya = { workspace = true, optional = true }
+
+[lints]
+workspace = true

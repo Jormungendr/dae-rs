@@ -1,0 +1,24 @@
+[package]
+name = "dae-control"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+arc-swap = { workspace = true }
+aya = { workspace = true }
+bytemuck = { workspace = true }
+dae-abi = { workspace = true, features = ["aya-pod"] }
+dae-matcher = { workspace = true }
+libc = { workspace = true }
+rustix = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+
+[dev-dependencies]
+dae-syntax = { workspace = true }
+
+[lints]
+workspace = true

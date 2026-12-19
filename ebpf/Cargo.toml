@@ -1,0 +1,41 @@
+[workspace]
+resolver = "2"
+members = [
+    "dae-ebpf-common",
+    "dae-ebpf-tc",
+    "dae-ebpf-xdp",
+    "dae-ebpf-trace",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR GPL-2.0-only"
+
+[workspace.dependencies]
+aya-ebpf = "0.3.0"
+bytemuck = { version = "1.21", default-features = false, features = ["derive", "min_const_generics"] }
+dae-abi = { path = "../crates/dae-abi" }
+dae-ebpf-common = { path = "dae-ebpf-common" }
+
+[profile.dev]
+opt-level = 3
+debug = false
+debug-assertions = false
+overflow-checks = false
+lto = true
+panic = "abort"
+incremental = false
+codegen-units = 1
+rpath = false
+
+[profile.release]
+opt-level = 3
+debug = false
+debug-assertions = false
+overflow-checks = false
+lto = true
+panic = "abort"
+incremental = false
+codegen-units = 1
+rpath = false

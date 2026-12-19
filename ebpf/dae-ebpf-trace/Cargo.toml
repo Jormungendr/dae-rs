@@ -1,0 +1,12 @@
+[package]
+name = "dae-ebpf-trace"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "dae-ebpf-trace"
+path = "src/main.rs"
+
+[dependencies]
+aya-ebpf = { workspace = true }

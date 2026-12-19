@@ -1,0 +1,23 @@
+[package]
+name = "dae-dns"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+aws-lc-rs = { workspace = true }
+dae-abi = { workspace = true }
+dae-matcher = { workspace = true }
+dae-syntax = { workspace = true }
+quinn = { workspace = true }
+rustc-hash = { workspace = true }
+rustls = { workspace = true }
+rustls-pki-types = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-rustls = { workspace = true }
+webpki-roots = { workspace = true }
+
+[lints]
+workspace = true

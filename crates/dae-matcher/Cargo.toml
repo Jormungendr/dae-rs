@@ -1,0 +1,19 @@
+[package]
+name = "dae-matcher"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+bytemuck = { workspace = true }
+crc32fast = { workspace = true }
+dae-abi = { workspace = true }
+dae-syntax = { workspace = true }
+dredge = { workspace = true }
+dredge-chimera = { workspace = true }
+rustc-hash = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

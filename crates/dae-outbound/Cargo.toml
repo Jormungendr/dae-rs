@@ -1,0 +1,26 @@
+[package]
+name = "dae-outbound"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+aws-lc-rs = { workspace = true }
+blake2 = { workspace = true }
+bytes = { workspace = true }
+dae-syntax = { workspace = true }
+dredge = { workspace = true }
+quinn = { workspace = true }
+quinn-proto = { workspace = true }
+rustc-hash = { workspace = true }
+rustls = { workspace = true }
+rustls-pki-types = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-rustls = { workspace = true }
+webpki-roots = { workspace = true }
+
+[lints]
+workspace = true
