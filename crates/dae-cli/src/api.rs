@@ -54,6 +54,7 @@ pub(crate) struct DaemonSharedState {
     pub(crate) epoch_mgr: Arc<RoutingEpochManager>,
     pub(crate) generation: ArcSwap<ActiveRuntimeGeneration>,
     pub(crate) bpf: Option<Arc<Mutex<Ebpf>>>,
+    pub(crate) arena: Option<Arc<dae_arena::DaeArena>>,
     pub(crate) recent_events: Mutex<VecDeque<FormattedDaeEvent>>,
     pub(crate) op_tx: mpsc::Sender<ControlOp>,
 }

@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod anytls;
+pub mod bandit;
 pub mod chain;
 pub mod congestion;
 pub mod group;
@@ -25,6 +26,7 @@ use thiserror::Error;
 use tokio_rustls::TlsConnector;
 
 pub use anytls::{AnyTlsConfig, AnyTlsDialer, AnyTlsMuxStream, AnyTlsServer, PaddingScheme};
+pub use bandit::{DiscountedThompsonArm, Exp3IxState, SplitMix64, THOMPSON_HALF_LIFE_SECS};
 pub use chain::{DirectDialer, ProxyChainDialer, build_dialer_from_spec};
 pub use congestion::{
     Bbr3Config, Bbr3Controller, BrutalConfig, BrutalController, QuicCcOverride,
@@ -35,7 +37,7 @@ pub use group::{
     ProbeDim,
 };
 pub use hysteria2::{
-    Hysteria2Config, Hysteria2Dialer, Hysteria2Server, SalamanderUdpSocket,
+    Hysteria2Config, Hysteria2Dialer, Hysteria2Server, SalamanderGsoCodec, SalamanderUdpSocket,
     parse_rate_to_bytes_per_sec,
 };
 pub use subscription::{
@@ -461,5 +463,199 @@ mod tests {
         grp.members[0].record_probe(dim, None);
         let d_failover = grp.select_dialer(dim).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(d_failover.tag(), "JP-Backup");
+    }
+
+    #[tokio::test]
+    async fn thompson_and_exp3_ix_cutover_on_step_degradation_and_recover() {
+        // 1. Omitted `policy:` defaults to `GroupPolicy::Thompson`!
+        let cfg = DaeConfig::parse_str(
+            r#"
+            global {}
+            node {
+                'anytls://pw@127.0.0.1:8443/#NodeA'
+                'hy2://pw@127.0.0.1:9443/#NodeB'
+            }
+            group {
+                auto_thompson {}
+                auto_exp3 { policy: exp3_ix }
+            }
+            routing { fallback: auto_thompson }
+            "#,
+        )
+        .unwrap_or_else(|e| panic!("parse cfg: {e}"));
+        assert_eq!(cfg.groups[0].policy, dae_syntax::GroupPolicy::Thompson);
+        assert_eq!(cfg.groups[1].policy, dae_syntax::GroupPolicy::Exp3Ix);
+
+        let catalog = load_all_nodes(&cfg.nodes, &[], None, 0, 0, &[])
+            .await
+            .unwrap_or_else(|e| panic!("load_all_nodes: {e}"));
+        let mgr = OutboundManager::build(&cfg.groups, &cfg.global, catalog, None)
+            .unwrap_or_else(|e| panic!("OutboundManager::build: {e}"));
+        let th_grp = mgr
+            .groups_by_name
+            .get("auto_thompson")
+            .unwrap_or_else(|| panic!("missing auto_thompson"));
+        let e3_grp = mgr
+            .groups_by_name
+            .get("auto_exp3")
+            .unwrap_or_else(|| panic!("missing auto_exp3"));
+
+        let dim = ProbeDim {
+            is_udp: false,
+            is_ipv6: false,
+        };
+
+        // 2. Warm up NodeA as faster (25ms) vs NodeB (45ms).
+        for _ in 0..30 {
+            th_grp.record_passive_feedback(0, dim, Some(25.0), 0, 1, 0);
+            th_grp.record_passive_feedback(1, dim, Some(45.0), 0, 1, 0);
+            e3_grp.record_passive_feedback(0, dim, Some(25.0), 0, 1, 0);
+            e3_grp.record_passive_feedback(1, dim, Some(45.0), 0, 1, 0);
+        }
+
+        // 3. Step-degrade NodeA (320ms + retransmits + errors) while NodeB stays at 45ms.
+        let mut th_picked_b = 0usize;
+        let mut e3_picked_b = 0usize;
+        for _ in 0..80 {
+            let (idx, _) = th_grp
+                .select_member_with_index(dim)
+                .unwrap_or_else(|e| panic!("{e}"));
+            if idx == 1 {
+                th_picked_b += 1;
+                th_grp.record_passive_feedback(1, dim, Some(45.0), 0, 1, 0);
+            } else {
+                th_grp.record_passive_feedback(0, dim, Some(320.0), 3, 0, 1);
+            }
+
+            let (eidx, _) = e3_grp
+                .select_member_with_index(dim)
+                .unwrap_or_else(|e| panic!("{e}"));
+            if eidx == 1 {
+                e3_picked_b += 1;
+                e3_grp.record_passive_feedback(1, dim, Some(45.0), 0, 1, 0);
+            } else {
+                e3_grp.record_passive_feedback(0, dim, Some(320.0), 3, 0, 1);
+            }
+        }
+        assert!(
+            th_picked_b >= 68,
+            "expected Thompson to shift >=85% traffic to healthy NodeB, got {th_picked_b}/80"
+        );
+        assert!(
+            e3_picked_b >= 50,
+            "expected EXP3-IX to shift majority traffic to healthy NodeB, got {e3_picked_b}/80"
+        );
+
+        // 4. Verify Sub-RTT Exploration Fallback succeeds seamlessly when one arm is unreachable!
+        let echo_addr = spawn_tcp_echo_server().await;
+        let dead_arm: Arc<dyn OutboundDialer> =
+            build_dialer_from_spec("dead", "anytls://pw@127.0.0.1:1/", 0, 0, &[])
+                .unwrap_or_else(|e| panic!("{e}"));
+        let live_arm: Arc<dyn OutboundDialer> = Arc::new(DirectDialer::default());
+        let fb_cfg = DaeConfig::parse_str(
+            r#"
+            global {}
+            group { fb_grp {} }
+            routing { fallback: fb_grp }
+            "#,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        let fb_catalog = vec![
+            CatalogNode {
+                name: "dead".to_owned(),
+                subtag: None,
+                raw_uri: "anytls://pw@127.0.0.1:1/".to_owned(),
+                dialer: dead_arm,
+            },
+            CatalogNode {
+                name: "live".to_owned(),
+                subtag: None,
+                raw_uri: "direct".to_owned(),
+                dialer: live_arm,
+            },
+        ];
+        let fb_mgr = OutboundManager::build(&fb_cfg.groups, &fb_cfg.global, fb_catalog, None)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let fb_grp = fb_mgr
+            .groups_by_name
+            .get("fb_grp")
+            .unwrap_or_else(|| panic!("missing fb_grp"));
+        // Even with dead arm selected first, fallback connects to live echo server!
+        let (_used_idx, mut stream) = fb_grp
+            .dial_tcp_resilient(dim, &DialTarget::from_socket_addr(echo_addr))
+            .await
+            .unwrap_or_else(|e| panic!("dial_tcp_resilient failed: {e}"));
+        stream
+            .write_all(b"resilient-ok")
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        stream.shutdown().await.unwrap_or_else(|e| panic!("{e}"));
+        let mut got = Vec::new();
+        stream
+            .read_to_end(&mut got)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(got, b"resilient-ok");
+    }
+
+    #[tokio::test]
+    async fn salamander_gso_gro_multi_segment_roundtrip() {
+        let psk = b"stride-aware-salamander-test-key";
+        let seg_sz = 1200usize;
+        let num_full = 15usize;
+        let tail_sz = 333usize;
+        let mut plain = Vec::with_capacity(num_full * seg_sz + tail_sz);
+        for i in 0..(num_full * seg_sz + tail_sz) {
+            plain.push(((i * 17 + 29) & 0xff) as u8);
+        }
+
+        let mut wire = Vec::new();
+        let out_stride = SalamanderGsoCodec::encode_gso_batch(psk, &plain, Some(seg_sz), &mut wire)
+            .unwrap_or_else(|| panic!("expected multi-segment GSO stride"));
+        assert_eq!(out_stride, seg_sz + 8);
+        assert_eq!(wire.len(), num_full * (seg_sz + 8) + (tail_sz + 8));
+
+        let wire_len = wire.len();
+        let (decoded_len, plain_stride) =
+            SalamanderGsoCodec::decode_gro_in_place(psk, &mut wire, wire_len, out_stride)
+                .unwrap_or_else(|| panic!("expected valid GRO decode"));
+        assert_eq!(decoded_len, plain.len());
+        assert_eq!(plain_stride, seg_sz);
+        assert_eq!(&wire[..decoded_len], &plain[..]);
+
+        // Live SalamanderUdpSocket capability check & loopback datagram roundtrip.
+        use quinn::AsyncUdpSocket as _;
+        let srv_std = std::net::UdpSocket::bind("127.0.0.1:0").unwrap_or_else(|e| panic!("{e}"));
+        let srv_addr = srv_std.local_addr().unwrap_or_else(|e| panic!("{e}"));
+        let cli_std = std::net::UdpSocket::bind("127.0.0.1:0").unwrap_or_else(|e| panic!("{e}"));
+        let srv = SalamanderUdpSocket::wrap(srv_std, Some(psk)).unwrap_or_else(|e| panic!("{e}"));
+        let cli = SalamanderUdpSocket::wrap(cli_std, Some(psk)).unwrap_or_else(|e| panic!("{e}"));
+        assert!(cli.max_transmit_segments() >= 1);
+        assert!(srv.max_receive_segments() >= 1);
+
+        let payload = vec![0x5Au8; 1024];
+        let tx = quinn::udp::Transmit {
+            destination: srv_addr,
+            ecn: None,
+            contents: &payload,
+            segment_size: None,
+            src_ip: None,
+        };
+        let mut poller = Arc::clone(&cli).create_io_poller();
+        std::future::poll_fn(|cx| poller.as_mut().poll_writable(cx))
+            .await
+            .unwrap_or_else(|e| panic!("poll_writable: {e}"));
+        cli.try_send(&tx).unwrap_or_else(|e| panic!("try_send: {e}"));
+
+        let mut rx_buf = vec![0u8; 65_536];
+        let mut meta = [quinn::udp::RecvMeta::default()];
+        let n = std::future::poll_fn(|cx| {
+            let mut slices = [std::io::IoSliceMut::new(&mut rx_buf)];
+            srv.poll_recv(cx, &mut slices, &mut meta)
+        })
+        .await
+        .unwrap_or_else(|e| panic!("poll_recv: {e}"));
+        assert_eq!(n, 1);
+        assert_eq!(&rx_buf[..meta[0].len], &payload[..]);
     }
 }

@@ -346,8 +346,40 @@ pub fn sniff_http_host(buf: &[u8]) -> SniffOutcome {
     SniffOutcome::NeedMore
 }
 
+/// Allocation-free SWAR 8-byte-at-a-time `\r\n` scanner (pure safe Rust, zero branches per chunk).
+#[inline]
 fn find_crlf(slice: &[u8]) -> Option<usize> {
-    slice.windows(2).position(|w| w == b"\r\n")
+    if slice.len() < 2 {
+        return None;
+    }
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const CR_MASK: u64 = 0x0D0D_0D0D_0D0D_0D0D;
+
+    let mut i = 0usize;
+    while i + 8 < slice.len() {
+        let word = u64::from_le_bytes([
+            slice[i],
+            slice[i + 1],
+            slice[i + 2],
+            slice[i + 3],
+            slice[i + 4],
+            slice[i + 5],
+            slice[i + 6],
+            slice[i + 7],
+        ]);
+        let eq_cr = word ^ CR_MASK;
+        let mut hits = eq_cr.wrapping_sub(LO) & !eq_cr & HI;
+        while hits != 0 {
+            let lane = (hits.trailing_zeros() >> 3) as usize;
+            if slice[i + lane + 1] == b'\n' {
+                return Some(i + lane);
+            }
+            hits &= hits - 1;
+        }
+        i += 8;
+    }
+    slice[i..].windows(2).position(|w| w == b"\r\n").map(|p| i + p)
 }
 
 fn trim_ascii_ws(mut s: &[u8]) -> &[u8] {

@@ -174,6 +174,40 @@ impl RoutingEpochManager {
         Ok(target_slot)
     }
 
+    /// Evaluates `domain` against the active epoch's HyperPtr + `SymbolicDerivDfa` matcher and
+    /// writes matching `(active_slot, ip) -> RuleBitmap` entries directly into shared kernel
+    /// `BPF_MAP_TYPE_ARENA` (`0` syscalls!).
+    pub fn record_dns_resolution_arena(
+        &self,
+        arena: &dae_arena::DaeArena,
+        domain: &[u8],
+        ips: &[IpAddr],
+        now_ms: u64,
+    ) -> usize {
+        if ips.is_empty() {
+            return 0;
+        }
+        let guard = self.active.load();
+        let Some(snapshot) = guard.as_ref() else {
+            return 0;
+        };
+        let mut scratch = snapshot.compiled.domain_matcher.alloc_scratch();
+        let bitmap = snapshot
+            .compiled
+            .domain_matcher
+            .match_domain(domain, &mut scratch);
+        if bitmap == RuleBitmap::empty() {
+            return 0;
+        }
+        let mut written = 0usize;
+        for &ip in ips {
+            if arena.write_domain_mapping(snapshot.slot as u8, ip_to_abi(ip), &bitmap, now_ms) {
+                written += 1;
+            }
+        }
+        written
+    }
+
     /// Evaluates `domain` against the active epoch's `FusedDomainMatcher` and writes matching
     /// `(active_slot, ip) -> RuleBitmap` entries into BPF `DOMAIN_ROUTING`.
     pub fn record_dns_resolution(

@@ -13,7 +13,9 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
+use dae_arena::DaeArena;
 use dae_matcher::{BitmapPoolBuilder, FusedDomainMatcher, IpCidr, MergedIpLpmBuilder};
+use dae_outbound::{DiscountedThompsonArm, SplitMix64};
 use dae_syntax::DomainMatchKind;
 use rustix::process::{Pid, Signal, kill_process};
 
@@ -27,7 +29,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[command(
     name = "dae-rs",
     version,
-    about = "100% Pure-Rust Linux >= 6.6 LTS eBPF/TCX transparent proxy engine"
+    about = "100% Pure-Rust Linux >= 6.12 LTS+ eBPF/TCX/Arena/io_uring transparent proxy engine"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -130,8 +132,15 @@ fn main() -> ExitCode {
     match cli.command {
         Command::Version => match dae_control::check_host_kernel_baseline() {
             Ok((maj, min, pat)) => {
+                let uring_info = match dae_uring::UringCapabilities::probe() {
+                    Ok(c) => format!(
+                        "single_issuer={},pbuf_ring={},send_zc={},ktls={},zcrx={:?}",
+                        c.has_single_issuer, c.has_pbuf_ring, c.has_send_zc, c.has_ktls, c.zcrx
+                    ),
+                    Err(e) => format!("unavailable({e})"),
+                };
                 println!(
-                    "dae-rs {} (allocator=mimalloc-v3, crypto=aws-lc-rs, kernel={maj}.{min}.{pat})",
+                    "dae-rs {} (allocator=mimalloc-v3, crypto=aws-lc-rs, kernel={maj}.{min}.{pat}, uring=[{uring_info}])",
                     env!("CARGO_PKG_VERSION")
                 );
                 ExitCode::SUCCESS
@@ -433,6 +442,110 @@ fn run_microbenchmarks(rule_count: usize, iterations: usize) -> Result<(), Strin
         "  Naive Per-Rule CIDR Loop   : {naive_ns:.1} ns/op -> Merged LPM speedup = {:.1}x",
         naive_ns / lpm_ns.max(0.1)
     );
+
+    // 3. v2.0 GeoSite-scale 50,000-domain DAEDOM02 (ZorFuseFilter16 + PtrHashMphf) benchmark
+    const GEOSITE_N: usize = 50_000;
+    let mut geo_domains = Vec::with_capacity(GEOSITE_N);
+    for i in 0..GEOSITE_N {
+        geo_domains.push(format!("edge-{i:05}.svc-{}.cloud.net", i & 127));
+    }
+    let geo_t0 = Instant::now();
+    let geo_matcher = FusedDomainMatcher::compile(
+        geo_domains
+            .iter()
+            .enumerate()
+            .map(|(i, d)| (i % 256, DomainMatchKind::Full, d.as_str())),
+    )
+    .map_err(|e| e.to_string())?;
+    let geo_compile_dur = geo_t0.elapsed();
+    let geo_snap = geo_matcher.to_snapshot_bytes();
+    let neg_probe = b"definitely-absent.example-miss.invalid";
+    let pos_probe = geo_domains[12_345].as_bytes();
+    let mut geo_sc = geo_matcher.alloc_scratch();
+    let geo_q_t0 = Instant::now();
+    for i in 0..iters {
+        // 95% negative queries pruned by L1/L2 ZorFuseFilter16 + 5% positive PtrHashMphf hits.
+        let q = if i % 20 == 0 { pos_probe } else { neg_probe };
+        let bits = geo_matcher.match_domain(q, &mut geo_sc);
+        hit_acc = hit_acc.wrapping_add(u64::from(bits.words[0]));
+    }
+    let geo_q_ns = (geo_q_t0.elapsed().as_nanos() as f64) / (iters as f64);
+    println!(
+        "  DAEDOM02 50k GeoSite       : compile={geo_compile_dur:?}, snap={} KiB ({:.1} B/key), 95%neg/5%pos={geo_q_ns:.1} ns/op ({:.2} M ops/s)",
+        geo_snap.len() / 1024,
+        (geo_snap.len() as f64) / (GEOSITE_N as f64),
+        1000.0 / geo_q_ns.max(0.1)
+    );
+
+    // 4. v2.0 Krapivin (2025) ArenaConnFunnel 92% load-factor benchmark (241,172 / 262,144 slots)
+    let arena = DaeArena::new_anonymous_for_test().map_err(|e| e.to_string())?;
+    let target_flows: usize = (dae_abi::CONN_FUNNEL_SLOTS * 92) / 100;
+    let mut total_ins_probes = 0u64;
+    let mut max_ins_probes = 0u32;
+    let mut sample_keys = Vec::with_capacity(4096);
+    for i in 0..target_flows {
+        let key = dae_abi::TuplesKey {
+            sip: dae_abi::Ip6AddrBytes::from_ipv4_be(u32::to_be(0x0a00_0000 | (i as u32))),
+            dip: dae_abi::Ip6AddrBytes::from_ipv4_be(u32::to_be(0xc633_6401)),
+            sport_be: u16::to_be((10000 + (i % 50000)) as u16),
+            dport_be: u16::to_be(443),
+            l4proto: 6,
+            pad: [0; 3],
+        };
+        let st = dae_abi::ConnState {
+            meta: dae_abi::RoutingMeta::published(2, 0, 0, 0),
+            ..dae_abi::ConnState::default()
+        };
+        let (ok, probes) = arena.upsert_conn_with_probes(&key, &st, 1_000, 300_000);
+        if ok {
+            total_ins_probes += u64::from(probes);
+            max_ins_probes = max_ins_probes.max(u32::from(probes));
+        }
+        if (i & 63) == 0 && sample_keys.len() < 4096 {
+            sample_keys.push(key);
+        }
+    }
+    let funnel_t0 = Instant::now();
+    let sample_len = sample_keys.len().max(1);
+    for i in 0..iters {
+        if let Some((_, st)) = arena.lookup_conn(&sample_keys[i % sample_len]) {
+            hit_acc = hit_acc.wrapping_add(u64::from(st.meta.outbound));
+        }
+    }
+    let funnel_ns = (funnel_t0.elapsed().as_nanos() as f64) / (iters as f64);
+    println!(
+        "  Krapivin Funnel (92% load) : {target_flows}/{} flows, avg_probes={:.2}, max_probes={max_ins_probes}, lookup={funnel_ns:.1} ns/op ({:.2} M ops/s)",
+        dae_abi::CONN_FUNNEL_SLOTS,
+        (total_ins_probes as f64) / (target_flows as f64),
+        1000.0 / funnel_ns.max(0.1)
+    );
+
+    // 5. v2.0 Discounted Thompson Sampling step-degradation cutover simulation
+    let mut arm_a = DiscountedThompsonArm::new(0);
+    let mut arm_b = DiscountedThompsonArm::new(0);
+    let mut rng = SplitMix64::new(0xdaea_2026);
+    for t in 0..40u64 {
+        arm_a.observe_passive(t * 1000, Some(25.0), 0, 1, 0);
+        arm_b.observe_passive(t * 1000, Some(42.0), 0, 1, 0);
+    }
+    let mut picked_b_after = 0usize;
+    let post_rounds = 120usize;
+    for t in 40..(40 + post_rounds as u64) {
+        let now_ms = t * 1000;
+        let ca = arm_a.sample_cost_ms(now_ms, 0, &mut rng);
+        let cb = arm_b.sample_cost_ms(now_ms, 0, &mut rng);
+        if cb < ca {
+            picked_b_after += 1;
+            arm_b.observe_passive(now_ms, Some(42.0), 0, 1, 0);
+        } else {
+            // Node A degrades sharply: 260ms + retransmission loss!
+            arm_a.observe_passive(now_ms, Some(260.0), 2, 0, 1);
+        }
+    }
+    println!(
+        "  Discounted Thompson Bandit : post-degradation healthy arm B share = {picked_b_after}/{post_rounds} ({:.1}%)",
+        (picked_b_after as f64) * 100.0 / (post_rounds as f64)
+    );
     Ok(())
 }
 
@@ -530,6 +643,7 @@ ffffffff81a41200 T consume_skb
                 outbound_mgr,
             }),
             bpf: None,
+            arena: None,
             recent_events: Mutex::new(VecDeque::new()),
             op_tx,
         });

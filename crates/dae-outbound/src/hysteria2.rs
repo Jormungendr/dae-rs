@@ -214,20 +214,114 @@ impl UdpPoller for TokioUdpWritePoller {
     }
 }
 
+/// Stride-aware Hysteria2 Salamander codec supporting Linux `UDP_SEGMENT` (GSO) batch encoding
+/// (single `aws_lc_rs::rand::fill` call for up to `64` segments, output stride `seg_len + 8`)
+/// and in-place `UDP_GRO` batch decoding (zero heap allocation).
+pub struct SalamanderGsoCodec;
+
+impl SalamanderGsoCodec {
+    /// Encodes `payload` (optionally split into `segment_size` chunks) into `out` as concatenated
+    /// `8B_salt || (chunk ^ BLAKE2b-256(psk || 8B_salt))` frames.
+    ///
+    /// Returns `Some(seg_sz + 8)` when multiple segments were encoded (`UDP_SEGMENT` stride),
+    /// or `None` when a single datagram was encoded.
+    pub fn encode_gso_batch(
+        psk: &[u8],
+        payload: &[u8],
+        segment_size: Option<usize>,
+        out: &mut Vec<u8>,
+    ) -> Option<usize> {
+        out.clear();
+        if payload.is_empty() {
+            return None;
+        }
+        let seg_sz = segment_size.filter(|&s| s > 0 && s < payload.len());
+        let chunk_len = seg_sz.unwrap_or(payload.len());
+        let num_chunks = payload.len().div_ceil(chunk_len);
+        out.reserve(payload.len() + num_chunks * 8);
+
+        let mut salts = [0u8; 64 * 8];
+        let mut salt_vec;
+        let salt_slice: &mut [u8] = if num_chunks <= 64 {
+            &mut salts[..num_chunks * 8]
+        } else {
+            salt_vec = vec![0u8; num_chunks * 8];
+            &mut salt_vec[..]
+        };
+        let _ = aws_lc_rs::rand::fill(salt_slice);
+
+        for (i, chunk) in payload.chunks(chunk_len).enumerate() {
+            let mut salt = [0u8; 8];
+            salt.copy_from_slice(&salt_slice[i * 8..(i + 1) * 8]);
+            let start = out.len();
+            out.extend_from_slice(&salt);
+            out.extend_from_slice(chunk);
+            salamander_xor_in_place(psk, &salt, &mut out[start + 8..]);
+        }
+
+        if num_chunks > 1 {
+            Some(chunk_len + 8)
+        } else {
+            None
+        }
+    }
+
+    /// Decodes a `UDP_GRO`-coalesced buffer in-place (`wire_stride` bytes per Salamander frame,
+    /// final tail `<= wire_stride`). Returns `Some((total_plain_len, plain_stride))`, or `None`
+    /// if all frames were malformed (`<= 8` bytes).
+    pub fn decode_gro_in_place(
+        psk: &[u8],
+        buf: &mut [u8],
+        wire_len: usize,
+        wire_stride: usize,
+    ) -> Option<(usize, usize)> {
+        if wire_len <= 8 || wire_stride <= 8 || wire_len > buf.len() {
+            return None;
+        }
+        let plain_stride = wire_stride - 8;
+        let mut src_off = 0usize;
+        let mut dst_off = 0usize;
+        while src_off < wire_len {
+            let seg_len = (wire_len - src_off).min(wire_stride);
+            if seg_len <= 8 {
+                break;
+            }
+            let mut salt = [0u8; 8];
+            salt.copy_from_slice(&buf[src_off..src_off + 8]);
+            let payload_start = src_off + 8;
+            let payload_end = src_off + seg_len;
+            salamander_xor_in_place(psk, &salt, &mut buf[payload_start..payload_end]);
+            if dst_off != payload_start {
+                buf.copy_within(payload_start..payload_end, dst_off);
+            }
+            dst_off += seg_len - 8;
+            src_off += wire_stride;
+        }
+        if dst_off == 0 {
+            None
+        } else {
+            Some((dst_off, plain_stride.min(dst_off)))
+        }
+    }
+}
+
 /// Custom `quinn::AsyncUdpSocket` transparently applying Hysteria2 Salamander XOR obfuscation
-/// (`8B_salt || (payload ^ BLAKE2b-256(psk || 8B_salt))`).
+/// with stride-aware Linux `UDP_SEGMENT` (GSO) & `UDP_GRO` batch offloading via `quinn::udp::UdpSocketState`.
 #[derive(Debug)]
 pub struct SalamanderUdpSocket {
     sock: Arc<UdpSocket>,
+    state: quinn::udp::UdpSocketState,
     psk: Option<Arc<[u8]>>,
 }
 
 impl SalamanderUdpSocket {
     pub fn wrap(std_sock: std::net::UdpSocket, psk: Option<&[u8]>) -> io::Result<Arc<Self>> {
         std_sock.set_nonblocking(true)?;
+        let state = quinn::udp::UdpSocketState::new((&std_sock).into())?;
         let sock = UdpSocket::from_std(std_sock)?;
         Ok(Arc::new(Self {
             sock: Arc::new(sock),
+            state,
             psk: psk.map(Arc::from),
         }))
     }
@@ -243,28 +337,56 @@ impl AsyncUdpSocket for SalamanderUdpSocket {
 
     fn try_send(&self, transmit: &quinn::udp::Transmit<'_>) -> io::Result<()> {
         if let Some(ref psk) = self.psk {
-            let mut salt = [0u8; 8];
-            let _ = aws_lc_rs::rand::fill(&mut salt);
-            let total_len = 8 + transmit.contents.len();
-            if total_len <= 2048 {
-                let mut stack_buf = [0u8; 2048];
-                stack_buf[..8].copy_from_slice(&salt);
-                stack_buf[8..total_len].copy_from_slice(transmit.contents);
-                salamander_xor_in_place(psk, &salt, &mut stack_buf[8..total_len]);
-                self.sock
-                    .try_send_to(&stack_buf[..total_len], transmit.destination)?;
-            } else {
-                let mut heap_buf = Vec::with_capacity(total_len);
-                heap_buf.extend_from_slice(&salt);
-                heap_buf.extend_from_slice(transmit.contents);
-                salamander_xor_in_place(psk, &salt, &mut heap_buf[8..]);
-                self.sock.try_send_to(&heap_buf, transmit.destination)?;
+            let mut wire_buf = Vec::with_capacity(
+                transmit.contents.len()
+                    + 8 * transmit
+                        .segment_size
+                        .map_or(1, |s| transmit.contents.len().div_ceil(s.max(1))),
+            );
+            let out_stride = SalamanderGsoCodec::encode_gso_batch(
+                psk,
+                transmit.contents,
+                transmit.segment_size,
+                &mut wire_buf,
+            );
+            let out_tx = quinn::udp::Transmit {
+                destination: transmit.destination,
+                ecn: transmit.ecn,
+                contents: &wire_buf,
+                segment_size: out_stride,
+                src_ip: transmit.src_ip,
+            };
+            let res = self.sock.try_io(tokio::io::Interest::WRITABLE, || {
+                self.state.send((&*self.sock).into(), &out_tx)
+            });
+            match res {
+                Err(e)
+                    if out_stride.is_some()
+                        && matches!(e.raw_os_error(), Some(5) | Some(22)) =>
+                {
+                    // Fallback per-segment send on EIO/EINVAL drivers without GSO stride support.
+                    let stride = out_stride.unwrap_or(wire_buf.len());
+                    for chunk in wire_buf.chunks(stride) {
+                        let single = quinn::udp::Transmit {
+                            destination: transmit.destination,
+                            ecn: transmit.ecn,
+                            contents: chunk,
+                            segment_size: None,
+                            src_ip: transmit.src_ip,
+                        };
+                        self.sock.try_io(tokio::io::Interest::WRITABLE, || {
+                            self.state.send((&*self.sock).into(), &single)
+                        })?;
+                    }
+                    Ok(())
+                }
+                other => other,
             }
         } else {
-            self.sock
-                .try_send_to(transmit.contents, transmit.destination)?;
+            self.sock.try_io(tokio::io::Interest::WRITABLE, || {
+                self.state.send((&*self.sock).into(), transmit)
+            })
         }
-        Ok(())
     }
 
     fn poll_recv(
@@ -277,51 +399,46 @@ impl AsyncUdpSocket for SalamanderUdpSocket {
             return Poll::Ready(Ok(0));
         }
 
-        if let Some(ref psk) = self.psk {
-            let mut scratch = [0u8; 2048];
-            loop {
-                let mut rbuf = ReadBuf::new(&mut scratch);
-                match self.sock.poll_recv_from(cx, &mut rbuf) {
-                    Poll::Pending => return Poll::Pending,
-                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                    Poll::Ready(Ok(addr)) => {
-                        let n = rbuf.filled().len();
-                        if n <= 8 {
-                            // Drop malformed <9B UDP noise packets per Hysteria2 Salamander spec.
-                            continue;
-                        }
-                        let mut salt = [0u8; 8];
-                        salt.copy_from_slice(&scratch[..8]);
-                        let payload = &mut scratch[8..n];
-                        salamander_xor_in_place(psk, &salt, payload);
-                        let copy_len = payload.len().min(bufs[0].len());
-                        bufs[0][..copy_len].copy_from_slice(&payload[..copy_len]);
-                        meta[0] = quinn::udp::RecvMeta {
-                            addr,
-                            len: copy_len,
-                            stride: copy_len,
-                            ecn: None,
-                            dst_ip: None,
-                        };
-                        return Poll::Ready(Ok(1));
-                    }
-                }
+        loop {
+            match self.sock.poll_recv_ready(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(())) => {}
             }
-        } else {
-            let mut rbuf = ReadBuf::new(&mut bufs[0]);
-            match self.sock.poll_recv_from(cx, &mut rbuf) {
-                Poll::Pending => Poll::Pending,
-                Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-                Poll::Ready(Ok(addr)) => {
-                    let len = rbuf.filled().len();
-                    meta[0] = quinn::udp::RecvMeta {
-                        addr,
-                        len,
-                        stride: len,
-                        ecn: None,
-                        dst_ip: None,
-                    };
-                    Poll::Ready(Ok(1))
+            if let Some(ref psk) = self.psk {
+                match self.sock.try_io(tokio::io::Interest::READABLE, || {
+                    self.state
+                        .recv((&*self.sock).into(), &mut bufs[..1], &mut meta[..1])
+                }) {
+                    Ok(0) => return Poll::Ready(Ok(0)),
+                    Ok(_) => {
+                        let wire_len = meta[0].len;
+                        let wire_stride = meta[0].stride;
+                        if let Some((plain_len, plain_stride)) =
+                            SalamanderGsoCodec::decode_gro_in_place(
+                                psk,
+                                &mut bufs[0],
+                                wire_len,
+                                wire_stride,
+                            )
+                        {
+                            meta[0].len = plain_len;
+                            meta[0].stride = plain_stride;
+                            return Poll::Ready(Ok(1));
+                        }
+                        // Drop malformed <9B UDP noise packets per Hysteria2 Salamander spec.
+                        continue;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                    Err(e) => return Poll::Ready(Err(e)),
+                }
+            } else {
+                match self.sock.try_io(tokio::io::Interest::READABLE, || {
+                    self.state.recv((&*self.sock).into(), bufs, meta)
+                }) {
+                    Ok(n) => return Poll::Ready(Ok(n)),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                    Err(e) => return Poll::Ready(Err(e)),
                 }
             }
         }
@@ -329,6 +446,18 @@ impl AsyncUdpSocket for SalamanderUdpSocket {
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
         self.sock.local_addr()
+    }
+
+    fn may_fragment(&self) -> bool {
+        self.state.may_fragment()
+    }
+
+    fn max_transmit_segments(&self) -> usize {
+        self.state.max_gso_segments()
+    }
+
+    fn max_receive_segments(&self) -> usize {
+        self.state.gro_segments()
     }
 }
 
@@ -371,6 +500,17 @@ impl Hysteria2Dialer {
             quic_crypto: Arc::new(quic_crypto),
             active_conn: Mutex::new(None),
         })
+    }
+
+    /// Samples passive QUIC path RTT (`ms`) and cumulative lost packets from the active connection.
+    pub async fn sample_quic_rtt_and_loss(&self) -> Option<(f64, u64)> {
+        let guard = self.active_conn.lock().await;
+        let conn = guard.as_ref()?;
+        if !conn.is_alive() {
+            return None;
+        }
+        let path = conn.conn.stats().path;
+        Some((path.rtt.as_secs_f64() * 1000.0, path.lost_packets))
     }
 
     async fn resolve_server_addr(&self) -> Result<SocketAddr, OutboundError> {

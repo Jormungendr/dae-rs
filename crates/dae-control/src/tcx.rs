@@ -9,13 +9,15 @@ use std::path::Path;
 
 use aya::{
     Ebpf, EbpfLoader,
-    maps::{Array, SockHash, SockMap},
+    maps::{Array, Map, SockHash, SockMap},
     programs::{
         CgroupAttachMode, CgroupSock, CgroupSockAddr, LinkOrder, NetworkInterface,
-        SchedClassifier, SkSkb, TcAttach, TcAttachType, Xdp, XdpMode,
+        SchedClassifier, SkMsg, SkSkb, SockOps, TcAttach, TcAttachType, Xdp, XdpMode,
     },
 };
 use dae_abi::{DaeEventRate, DaeParam, TuplesKey};
+use dae_arena::DaeArena;
+use std::sync::Arc;
 
 use crate::ControlError;
 use crate::netns::{DaeNetns, InterfaceInfo, TransparentListeners, VirtualLinkKind};
@@ -36,6 +38,7 @@ pub struct DataplaneAttachConfig {
 pub struct AttachedDataplane {
     pub bpf: Ebpf,
     pub xdp_bpf: Option<Ebpf>,
+    pub arena: Arc<DaeArena>,
     pub param: DaeParam,
 }
 
@@ -72,9 +75,15 @@ impl AttachedDataplane {
         let event_rate = DaeEventRate::default();
 
         let mut bpf = EbpfLoader::new()
+            .allow_unsupported_maps()
             .override_global("PARAM", &param, true)
             .override_global("EVENT_RATE", &event_rate, true)
             .load(tc_object_bytes)?;
+
+        // 0. Open shared 4 GiB-aligned `BPF_MAP_TYPE_ARENA` mmap & pre-fault Pages `1..N`.
+        let arena = open_dae_arena_from_ebpf(&bpf)?;
+        arena.set_control_plane_pid(std::process::id());
+        arena.set_lan_offload(cfg.lan_xdp_accel, false);
 
         // 1. Write `DAE_IFINDEX[0] = dae0_ifindex`.
         {
@@ -180,22 +189,23 @@ impl AttachedDataplane {
             )?;
         }
 
-        // 7. Attach Cgroup v2 socket-cookie -> `(pid, pname)` trackers if `/sys/fs/cgroup` is mounted.
+        // 7. Attach Cgroup v2 socket-cookie, local short-circuit & `sock_ops` telemetry hooks.
         if cfg.enable_cgroup_v2 && Path::new("/sys/fs/cgroup/cgroup.controllers").exists() {
             attach_cgroup_trackers(&mut bpf, Path::new("/sys/fs/cgroup"))?;
         }
 
-        // 8. Attach `SOCKHASH` `tcp_offload_redirect` stream verdict for zero-copy TCP relay.
+        // 8. Attach `SOCKHASH` `tcp_offload_redirect` + `PROXY_SOCKHASH` `dae_proxy_sk_msg`.
         if cfg.enable_tcp_offload {
             attach_sockhash_offload(&mut bpf)?;
+            attach_proxy_sk_msg(&mut bpf)?;
         }
 
-        // 9. Optionally attach `xdp_lan_fastpath` on L2 LAN interfaces.
+        // 9. Optionally attach `xdp_lan_fastpath` (`xdp.frags`) sharing `DAE_ARENA` via temp bpffs pin.
         let xdp_bpf = if cfg.lan_xdp_accel
             && !cfg.lan_interfaces.is_empty()
             && let Some(raw_xdp) = xdp_object_bytes
         {
-            Some(attach_lan_xdp(raw_xdp, &cfg.lan_interfaces)?)
+            Some(attach_lan_xdp(&bpf, raw_xdp, &cfg.lan_interfaces)?)
         } else {
             None
         };
@@ -203,21 +213,38 @@ impl AttachedDataplane {
         Ok(Self {
             bpf,
             xdp_bpf,
+            arena,
             param,
         })
     }
+}
+
+/// Extracts `DAE_ARENA` FD from a loaded `Ebpf` object and maps it into a 4 GiB-aligned [`DaeArena`].
+pub fn open_dae_arena_from_ebpf(bpf: &Ebpf) -> Result<Arc<DaeArena>, ControlError> {
+    let Some(Map::Unsupported(map_data)) = bpf.map("DAE_ARENA") else {
+        return Err(ControlError::Info(
+            "missing or unexpected `DAE_ARENA` map in eBPF object".to_owned(),
+        ));
+    };
+    let arena = DaeArena::from_map_fd(map_data.fd().as_fd())
+        .map_err(|e| ControlError::Info(format!("failed to mmap DAE_ARENA: {e}")))?;
+    Ok(Arc::new(arena))
 }
 
 /// Loads `dae-ebpf-tc.bpf.o` for standalone `BPF_PROG_TEST_RUN` unit testing without attaching to host NICs.
 pub fn load_standalone_tc_for_test(
     tc_object_bytes: &[u8],
     param: &DaeParam,
-) -> Result<Ebpf, ControlError> {
+) -> Result<(Ebpf, Arc<DaeArena>), ControlError> {
     let event_rate = DaeEventRate::default();
     let mut bpf = EbpfLoader::new()
+        .allow_unsupported_maps()
         .override_global("PARAM", param, true)
         .override_global("EVENT_RATE", &event_rate, true)
         .load(tc_object_bytes)?;
+
+    // Keep arena mmap alive while loading and running programs (must occur before `BPF_PROG_LOAD`).
+    let arena = open_dae_arena_from_ebpf(&bpf)?;
 
     for prog_name in [
         "tc_wan_egress_l2",
@@ -236,7 +263,7 @@ pub fn load_standalone_tc_for_test(
             source,
         })?;
     }
-    Ok(bpf)
+    Ok((bpf, arena))
 }
 
 /// Result of running a loaded `SchedClassifier` program through `SYS_bpf(BPF_PROG_TEST_RUN)`.
@@ -378,7 +405,14 @@ fn attach_cgroup_trackers(bpf: &mut Ebpf, cg_path: &Path) -> Result<(), ControlE
             .map_err(|e| ControlError::Info(format!("attach `{name}`: {e}")))?;
     }
 
-    for name in ["cg_connect4", "cg_connect6", "cg_sendmsg4", "cg_sendmsg6"] {
+    for name in [
+        "cg_connect4",
+        "cg_connect6",
+        "cg_sendmsg4",
+        "cg_sendmsg6",
+        "cg_recvmsg4",
+        "cg_recvmsg6",
+    ] {
         let prog: &mut CgroupSockAddr = bpf
             .program_mut(name)
             .ok_or_else(|| ControlError::Info(format!("missing `{name}`")))?
@@ -391,7 +425,80 @@ fn attach_cgroup_trackers(bpf: &mut Ebpf, cg_path: &Path) -> Result<(), ControlE
         prog.attach(&cg_file, CgroupAttachMode::Single)
             .map_err(|e| ControlError::Info(format!("attach `{name}`: {e}")))?;
     }
+
+    if let Some(prog_any) = bpf.program_mut("dae_sock_ops") {
+        let prog: &mut SockOps = prog_any
+            .try_into()
+            .map_err(|e| ControlError::Info(format!("`dae_sock_ops` type mismatch: {e}")))?;
+        prog.load().map_err(|source| ControlError::VerifierRejected {
+            program: "dae_sock_ops".to_owned(),
+            source,
+        })?;
+        prog.attach(&cg_file, CgroupAttachMode::Single)
+            .map_err(|e| ControlError::Info(format!("attach `dae_sock_ops`: {e}")))?;
+    }
     Ok(())
+}
+
+fn attach_proxy_sk_msg(bpf: &mut Ebpf) -> Result<(), ControlError> {
+    let proxy_fd = {
+        let Some(map) = bpf.map("PROXY_SOCKHASH") else {
+            return Ok(());
+        };
+        let sock_hash: SockHash<_, TuplesKey> = SockHash::try_from(map)?;
+        sock_hash
+            .fd()
+            .try_clone()
+            .map_err(|e| ControlError::Info(format!("clone PROXY_SOCKHASH fd: {e}")))?
+    };
+    let Some(prog_any) = bpf.program_mut("dae_proxy_sk_msg") else {
+        return Ok(());
+    };
+    let prog: &mut SkMsg = prog_any
+        .try_into()
+        .map_err(|e| ControlError::Info(format!("`dae_proxy_sk_msg` type mismatch: {e}")))?;
+    prog.load().map_err(|source| ControlError::VerifierRejected {
+        program: "dae_proxy_sk_msg".to_owned(),
+        source,
+    })?;
+    prog.attach(&proxy_fd)
+        .map_err(|e| ControlError::Info(format!("attach `dae_proxy_sk_msg`: {e}")))?;
+    Ok(())
+}
+
+/// Loads `dae-ebpf-xdp.bpf.o` (`xdp.frags`) for live `BPF_PROG_TEST_RUN` testing.
+pub fn load_standalone_xdp_for_test(xdp_object_bytes: &[u8]) -> Result<(Ebpf, Arc<DaeArena>), ControlError> {
+    let mut xdp_bpf = EbpfLoader::new()
+        .allow_unsupported_maps()
+        .load(xdp_object_bytes)?;
+    let arena = open_dae_arena_from_ebpf(&xdp_bpf)?;
+    let prog: &mut Xdp = xdp_bpf
+        .program_mut("xdp_lan_fastpath")
+        .ok_or_else(|| ControlError::Info("missing `xdp_lan_fastpath`".to_owned()))?
+        .try_into()
+        .map_err(|e| ControlError::Info(format!("`xdp_lan_fastpath` type mismatch: {e}")))?;
+    prog.load().map_err(|source| ControlError::VerifierRejected {
+        program: "xdp_lan_fastpath".to_owned(),
+        source,
+    })?;
+    Ok((xdp_bpf, arena))
+}
+
+/// Executes `xdp_lan_fastpath` (`xdp.frags`) in the live Linux kernel via `BPF_PROG_TEST_RUN`.
+pub fn prog_test_run_xdp(
+    xdp_bpf: &Ebpf,
+    prog_name: &str,
+    packet_in: &[u8],
+) -> Result<ProgTestRunOutcome, ControlError> {
+    let prog: &Xdp = xdp_bpf
+        .program(prog_name)
+        .ok_or_else(|| ControlError::Info(format!("missing XDP program `{prog_name}`")))?
+        .try_into()
+        .map_err(|e| ControlError::Info(format!("program `{prog_name}` is not Xdp: {e}")))?;
+    let prog_fd = prog
+        .fd()
+        .map_err(|e| ControlError::Info(format!("program `{prog_name}` has no loaded fd: {e}")))?;
+    raw_bpf_prog_test_run(prog_fd.as_fd(), packet_in)
 }
 
 fn attach_sockhash_offload(bpf: &mut Ebpf) -> Result<(), ControlError> {
@@ -420,8 +527,29 @@ fn attach_sockhash_offload(bpf: &mut Ebpf) -> Result<(), ControlError> {
     Ok(())
 }
 
-fn attach_lan_xdp(raw_xdp: &[u8], lans: &[InterfaceInfo]) -> Result<Ebpf, ControlError> {
-    let mut xdp_bpf = EbpfLoader::new().load(raw_xdp)?;
+fn attach_lan_xdp(tc_bpf: &Ebpf, raw_xdp: &[u8], lans: &[InterfaceInfo]) -> Result<Ebpf, ControlError> {
+    let pin_path = Path::new("/sys/fs/bpf").join(format!("dae_rs_arena_{}", std::process::id()));
+    let mut loader = EbpfLoader::new();
+    loader.allow_unsupported_maps();
+
+    // Share the exact same `DAE_ARENA` instance between `dae-ebpf-tc` and `dae-ebpf-xdp` via bpffs pin.
+    let pinned_arena = if let Some(Map::Unsupported(map_data)) = tc_bpf.map("DAE_ARENA") {
+        let _ = std::fs::remove_file(&pin_path);
+        if map_data.pin(&pin_path).is_ok() {
+            loader.map_pin_path("DAE_ARENA", &pin_path);
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    let xdp_res = loader.load(raw_xdp);
+    if pinned_arena {
+        let _ = std::fs::remove_file(&pin_path);
+    }
+    let mut xdp_bpf = xdp_res?;
     let prog: &mut Xdp = xdp_bpf
         .program_mut("xdp_lan_fastpath")
         .ok_or_else(|| ControlError::Info("missing `xdp_lan_fastpath`".to_owned()))?

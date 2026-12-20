@@ -8,6 +8,9 @@
 
 #![cfg_attr(not(test), no_std)]
 
+pub mod arena;
+pub use arena::*;
+
 use bytemuck::{Pod, Zeroable};
 
 /// Double-buffered routing epoch slots (`0` and `1`) for lock-free atomic hot reload.
@@ -180,7 +183,7 @@ impl TuplesKey {
 
 /// 1,024-bit rule hit bitmap (`128` bytes, `align(4)`) shared by `DOMAIN_ROUTING` and merged LPM pools.
 #[repr(C, align(4))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Pod, Zeroable)]
 pub struct RuleBitmap {
     pub words: [u32; RULE_BITMAP_WORDS],
 }

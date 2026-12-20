@@ -36,7 +36,7 @@ enum XtaskCmd {
         #[arg(long, default_value = "bpfel-unknown-none")]
         target: String,
     },
-    /// Build eBPF + `dae-rs` and verify all BPF programs/maps against the live host Linux >= 6.6 kernel verifier.
+    /// Build eBPF + `dae-rs` and verify all BPF programs/maps against the live host Linux >= 6.12 LTS+ kernel verifier.
     VerifyEbpf {
         #[arg(long, default_value = "bpfel-unknown-none")]
         target: String,

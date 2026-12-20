@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT OR GPL-2.0-only
-//! Linux >= 6.6 LTS unified `TCX` dataplane, cgroup v2 process tracker, `SOCKHASH` TCP offload,
-//! and direct pass-through observer for `dae-rs`.
+//! Linux >= 6.12 LTS+ unified `TCX` dataplane backed by `BPF_MAP_TYPE_ARENA` + Krapivin (2025)
+//! Funnel Hashing, cgroup v2 `connect`/`sendmsg`/`recvmsg` + `sock_ops` + `sk_msg` local proxy
+//! short-circuit, passive `tcp_sock` telemetry, `bpf_fib_lookup` + `bpf_sk_assign` LAN fastpath,
+//! and direct pass-through accounting.
 
 #![no_std]
 #![no_main]
@@ -9,7 +11,11 @@
 use aya_ebpf::{
     EbpfContext as _, Global,
     bindings::{
-        BPF_ANY, BPF_F_INGRESS, BPF_F_NO_PREALLOC, TC_ACT_OK, TC_ACT_SHOT, TC_ACT_UNSPEC,
+        BPF_ANY, BPF_F_INGRESS, BPF_F_NO_PREALLOC, BPF_FIB_LKUP_RET_SUCCESS,
+        BPF_SOCK_OPS_ACTIVE_ESTABLISHED_CB, BPF_SOCK_OPS_PASSIVE_ESTABLISHED_CB,
+        BPF_SOCK_OPS_RETRANS_CB, BPF_SOCK_OPS_RETRANS_CB_FLAG, BPF_SOCK_OPS_RTT_CB,
+        BPF_SOCK_OPS_RTT_CB_FLAG, BPF_SOCK_OPS_STATE_CB, BPF_SOCK_OPS_STATE_CB_FLAG,
+        TC_ACT_OK, TC_ACT_SHOT, TC_ACT_UNSPEC, bpf_fib_lookup as BpfFibLookup,
         sk_action::SK_PASS,
     },
     btf_maps::{
@@ -17,32 +23,69 @@ use aya_ebpf::{
         SockMap, lpm_trie::Key as LpmKey,
     },
     helpers::{
-        bpf_get_current_comm, bpf_get_current_pid_tgid, bpf_get_socket_cookie, bpf_ktime_get_ns,
-        bpf_loop, bpf_map_lookup_elem, bpf_redirect, bpf_redirect_peer, bpf_sk_assign,
-        bpf_sk_release, bpf_skb_change_head, bpf_skb_change_type, bpf_skb_pull_data,
-        bpf_skb_store_bytes,
+        bpf_fib_lookup, bpf_get_current_comm, bpf_get_current_pid_tgid, bpf_get_socket_cookie,
+        bpf_ktime_get_ns, bpf_loop, bpf_map_lookup_elem, bpf_redirect, bpf_redirect_peer,
+        bpf_sk_assign, bpf_sk_release, bpf_skb_change_head, bpf_skb_change_type,
+        bpf_skb_pull_data, bpf_skb_store_bytes, bpf_sock_hash_update,
     },
-    macros::{btf_map, cgroup_sock, cgroup_sock_addr, classifier, kprobe, stream_verdict},
-    programs::{ProbeContext, SkBuffContext, SockAddrContext, SockContext, TcContext},
+    macros::{
+        btf_map, cgroup_sock, cgroup_sock_addr, classifier, kprobe, sk_msg, sock_ops,
+        stream_verdict,
+    },
+    programs::{
+        ProbeContext, SkBuffContext, SkMsgContext, SockAddrContext, SockContext, SockOpsContext,
+        TcContext,
+    },
 };
 use dae_abi::{
+    ARENA_STAT_COOKIE_HITS, ARENA_STAT_FIB_REDIRECTS, ARENA_STAT_SK_ASSIGN,
+    ARENA_STAT_SKMSG_REDIRECTS, ARENA_STAT_SOCKOPS_RETRANS, ARENA_STAT_SOCKOPS_RTT,
+    ARENA_SUPERBLOCK_OFFSET, ArenaCookieEntry, BPF_F_MMAPABLE_FLAG, BPF_MAP_TYPE_ARENA_ID,
     BPF_STAT_EVENT_DROP, BPF_STAT_MAX, BPF_STAT_PARSE_UNSUPPORTED_L4,
     BPF_STAT_REDIRECT_REBIND_REJECTED, BPF_STAT_STATELESS_TCP_PASSTHROUGH,
     BPF_STAT_TCP_CONN_OVERFLOW, BPF_STAT_UDP_CONN_OVERFLOW, BPF_STAT_UNSOLICITED_UDP_SEEN,
-    CompactRule, ConnState, DAE_EVENT_BLOCKED, DAE_EVENT_BLOCKED_NOT_ALIVE,
-    DIRECT_STATS_DOWNLOAD, DIRECT_STATS_KEY_NUM, DIRECT_STATS_UPLOAD, DaeEvent, DaeEventRate,
-    DaeParam, DEFAULT_MAX_CONN_STATE_ENTRIES, DirectStatsValue, EVENT_RINGBUF_BYTES, IPVER_MASK_V4,
-    Ip6AddrBytes, MAX_COOKIE_PID_ENTRIES, MAX_DOMAIN_ROUTING_ENTRIES, MAX_LPM_BITMAP_GROUPS,
-    MAX_MERGED_LPM_ENTRIES, MAX_REDIRECT_TRACK_ENTRIES, MAX_ROUTING_HANDOFF_ENTRIES,
-    MAX_RULES_PER_EPOCH, MAX_TCP_OFFLOAD_SESSIONS, MacLpmData, OUTBOUND_BLOCK,
-    OUTBOUND_CONTROL_PLANE_ROUTING, OUTBOUND_DIRECT, OUTBOUND_MUST_RULES, PidPname,
-    ROUTING_EPOCH_SLOT_NUM, RULE_FLAG_MUST, RedirectTuple, RoutingEpochIp, RoutingHandoffEntry,
-    RoutingMeta, RuleBitmap, TCP_STATE_ACTIVE, TCP_STATE_CLOSING, TPROXY_MARK,
-    TrackedRedirectEntry, TuplesKey,
+    COOKIE_FLAG_HAS_PID, COOKIE_FLAG_SHORTCIRCUIT, CompactRule, ConnState, DAE_ARENA_PAGES,
+    DAE_EVENT_BLOCKED, DAE_EVENT_BLOCKED_NOT_ALIVE, DIRECT_STATS_DOWNLOAD, DIRECT_STATS_KEY_NUM,
+    DIRECT_STATS_UPLOAD, DaeEvent, DaeEventRate, DaeParam, DEFAULT_MAX_CONN_STATE_ENTRIES,
+    DirectStatsValue, EVENT_RINGBUF_BYTES, IPVER_MASK_V4, Ip6AddrBytes, MAX_COOKIE_PID_ENTRIES,
+    MAX_DOMAIN_ROUTING_ENTRIES, MAX_LPM_BITMAP_GROUPS, MAX_MERGED_LPM_ENTRIES,
+    MAX_REDIRECT_TRACK_ENTRIES, MAX_ROUTING_HANDOFF_ENTRIES, MAX_RULES_PER_EPOCH,
+    MAX_TCP_OFFLOAD_SESSIONS, MacLpmData, OUTBOUND_BLOCK, OUTBOUND_CONTROL_PLANE_ROUTING,
+    OUTBOUND_DIRECT, OUTBOUND_MUST_RULES, PidPname, ROUTING_EPOCH_SLOT_NUM, RULE_FLAG_MUST,
+    RedirectTuple, RoutingEpochIp, RoutingHandoffEntry, RoutingMeta, RuleBitmap,
+    TCP_STATE_ACTIVE, TCP_STATE_CLOSING, TELEMETRY_SLOT_NONE, TPROXY_MARK, TrackedRedirectEntry,
+    TuplesKey,
 };
 use dae_ebpf_common::{
-    ETH_HLEN, ETH_P_IPV6, IPPROTO_TCP, IPPROTO_UDP, RuleEvalInput, eval_compact_rule,
-    parse_packet_direct,
+    ArenaFunnelScratch, ETH_HLEN, ETH_P_IPV6, IPPROTO_TCP, IPPROTO_UDP, RuleEvalInput,
+    anchor_arena_map, bpf_arena_atomic_add_u64, bpf_arena_load_u16, bpf_arena_load_u32,
+    bpf_arena_load_u8, bpf_arena_lookup_conn_sc, bpf_arena_lookup_cookie_sc,
+    bpf_arena_lookup_domain_sc, bpf_arena_upsert_conn_sc, bpf_arena_upsert_cookie_sc,
+    eval_compact_rule, parse_packet_direct, superblock_liveness_offset, superblock_stat_offset,
+    telemetry_slot_offset,
+};
+
+#[repr(C)]
+struct LegacyArenaMapDef {
+    map_type: u32,
+    key_size: u32,
+    value_size: u32,
+    max_entries: u32,
+    map_flags: u32,
+    id: u32,
+    pinning: u32,
+}
+
+#[unsafe(link_section = "maps")]
+#[unsafe(no_mangle)]
+static DAE_ARENA: LegacyArenaMapDef = LegacyArenaMapDef {
+    map_type: BPF_MAP_TYPE_ARENA_ID,
+    key_size: 0,
+    value_size: 0,
+    max_entries: DAE_ARENA_PAGES as u32,
+    map_flags: BPF_F_MMAPABLE_FLAG,
+    id: 0,
+    pinning: 0,
 };
 
 const NO_PREALLOC: usize = BPF_F_NO_PREALLOC as usize;
@@ -159,6 +202,9 @@ static LISTEN_SOCKETS: SockMap<3> = SockMap::new();
 static FAST_SOCK: SockHash<TuplesKey, TOTAL_OFFLOAD_SOCKS> = SockHash::new();
 
 #[btf_map]
+static PROXY_SOCKHASH: SockHash<TuplesKey, TOTAL_OFFLOAD_SOCKS> = SockHash::new();
+
+#[btf_map]
 static TCP_OFFLOAD_PAUSE: LruHashMap<TuplesKey, u8, TOTAL_OFFLOAD_SOCKS> = LruHashMap::new();
 
 #[btf_map]
@@ -234,8 +280,11 @@ fn lookup_bitmap_group(slot: u32, gid: u32) -> Option<&'static RuleBitmap> {
 #[derive(Clone, Copy)]
 pub struct RouteLoopCtx {
     pkt: dae_ebpf_common::ParsedPacket,
+    handoff: RoutingHandoffEntry,
     pname: [u8; 16],
+    domain_bits: RuleBitmap,
     slot: u32,
+    pid: u32,
     d_gid: u32,
     s_gid: u32,
     m_gid: u32,
@@ -244,12 +293,21 @@ pub struct RouteLoopCtx {
     must: u8,
     is_wan: u8,
     matched: u8,
+    has_domain_bits: u8,
+    verdict_encoded_slot: u8,
+    l4_listener: u8,
 }
+
+const STEP_NEED_SLOW_PATH: i32 = i32::MIN;
+const STEP_DO_REDIRECT_DAE0: i32 = i32::MIN + 1;
 
 const NO_GROUP_ID: u32 = u32::MAX;
 
 #[btf_map]
 static ROUTE_SCRATCH: PerCpuArray<RouteLoopCtx, 1> = PerCpuArray::new();
+
+#[btf_map]
+static ARENA_SCRATCH: PerCpuArray<ArenaFunnelScratch, 1> = PerCpuArray::new();
 
 extern "C" fn eval_rule_loop_cb(index: u32, _raw_ctx: *mut core::ffi::c_void) -> i64 {
     if index >= MAX_RULES_PER_EPOCH as u32 {
@@ -267,11 +325,11 @@ extern "C" fn eval_rule_loop_cb(index: u32, _raw_ctx: *mut core::ffi::c_void) ->
     let daddr_bits = lookup_bitmap_group(lctx.slot, lctx.d_gid);
     let saddr_bits = lookup_bitmap_group(lctx.slot, lctx.s_gid);
     let mac_bits = lookup_bitmap_group(lctx.slot, lctx.m_gid);
-    let dom_key = RoutingEpochIp {
-        slot: lctx.slot,
-        addr: lctx.pkt.key.dip,
+    let domain_bits = if lctx.has_domain_bits != 0 {
+        Some(&lctx.domain_bits)
+    } else {
+        None
     };
-    let domain_bits = unsafe { DOMAIN_ROUTING.get(&dom_key) };
 
     let eval_in = RuleEvalInput {
         pkt: &lctx.pkt,
@@ -309,7 +367,7 @@ struct FirstPacketVerdict {
 
 /// Evaluates up to `MAX_RULES_PER_EPOCH = 1024` cacheline-packed rules via Linux 6.6+ `bpf_loop`
 /// in $O(1)$ verifier states after 1-shot merged LPM lookups.
-#[inline(always)]
+#[inline(never)]
 fn classify_first_packet(
     pkt: &dae_ebpf_common::ParsedPacket,
     pname: &[u8; 16],
@@ -319,7 +377,10 @@ fn classify_first_packet(
         .get(0)
         .copied()
         .filter(|&s| (s as usize) < ROUTING_EPOCH_SLOT_NUM)
-        .unwrap_or(0);
+        .unwrap_or_else(|| {
+            let s = unsafe { bpf_arena_load_u32(ARENA_SUPERBLOCK_OFFSET + 8) };
+            if (s as usize) < ROUTING_EPOCH_SLOT_NUM { s } else { 0 }
+        });
     let encoded_slot = (slot as u8).saturating_add(1);
     let rule_count = ROUTING_META
         .get(slot)
@@ -361,19 +422,46 @@ fn classify_first_packet(
     };
     // SAFETY: `ROUTE_SCRATCH` is a per-CPU array; BPF execution on this CPU is non-preemptible.
     unsafe {
-        *lctx_ptr = RouteLoopCtx {
-            pkt: *pkt,
-            pname: *pname,
-            slot,
-            d_gid,
-            s_gid,
-            m_gid,
-            mark: 0,
-            outbound: OUTBOUND_DIRECT,
-            must: 0,
-            is_wan: u8::from(is_wan),
-            matched: 0,
-        };
+        (*lctx_ptr).pkt = *pkt;
+        (*lctx_ptr).pname = *pname;
+        (*lctx_ptr).slot = slot;
+        (*lctx_ptr).d_gid = d_gid;
+        (*lctx_ptr).s_gid = s_gid;
+        (*lctx_ptr).m_gid = m_gid;
+        (*lctx_ptr).mark = 0;
+        (*lctx_ptr).outbound = OUTBOUND_DIRECT;
+        (*lctx_ptr).must = 0;
+        (*lctx_ptr).is_wan = u8::from(is_wan);
+        (*lctx_ptr).matched = 0;
+        (*lctx_ptr).has_domain_bits = 0;
+    }
+
+    // Lookup domain routing bitmap ONCE before `bpf_loop` (Arena Seqlock primary, HashMap fallback).
+    let dom_key = RoutingEpochIp {
+        slot,
+        addr: pkt.key.dip,
+    };
+    let found_arena_dom = if let Some(sc_ptr) = ARENA_SCRATCH.get_ptr_mut(0) {
+        let sc = unsafe { &mut *sc_ptr };
+        if unsafe { bpf_arena_lookup_domain_sc(sc, &dom_key) } {
+            unsafe {
+                (*lctx_ptr).domain_bits = sc.domain_bitmap;
+                (*lctx_ptr).has_domain_bits = 1;
+            }
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if !found_arena_dom
+        && let Some(bm) = unsafe { DOMAIN_ROUTING.get(&dom_key) }
+    {
+        unsafe {
+            (*lctx_ptr).domain_bits = *bm;
+            (*lctx_ptr).has_domain_bits = 1;
+        }
     }
 
     let _ = unsafe {
@@ -412,6 +500,13 @@ fn outbound_is_alive(outbound: u8, pkt: &dae_ebpf_common::ParsedPacket) -> bool 
     }
     let domain_idx: u32 = if pkt.key.l4proto == IPPROTO_UDP { 2 } else { 0 };
     let ip_idx: u32 = u32::from(pkt.ipver_mask != IPVER_MASK_V4);
+    let arena_dim = usize::from(pkt.key.l4proto == IPPROTO_UDP) * 2
+        + usize::from(pkt.ipver_mask != IPVER_MASK_V4);
+    if unsafe { bpf_arena_load_u32(superblock_liveness_offset(outbound, arena_dim)) }
+        == OUTBOUND_STATUS_DEAD
+    {
+        return false;
+    }
     let idx = u32::from(outbound) * 6 + domain_idx * 2 + ip_idx;
     OUTBOUND_CONNECTIVITY.get(idx).copied().unwrap_or(0) != OUTBOUND_STATUS_DEAD
 }
@@ -437,7 +532,7 @@ fn listener_l4proto_for_packet(pkt: &dae_ebpf_common::ParsedPacket) -> u8 {
     }
 }
 
-#[inline(always)]
+#[inline(never)]
 fn publish_redirect_track(
     skb_ptr: *mut aya_ebpf::bindings::__sk_buff,
     pkt: &dae_ebpf_common::ParsedPacket,
@@ -486,16 +581,16 @@ fn publish_redirect_track(
     let _ = REDIRECT_TRACK.insert(&rtuple, &rentry, u64::from(BPF_ANY));
 }
 
-#[inline(always)]
+#[inline(never)]
 fn redirect_skb_to_dae0(
     mut ctx: TcContext,
-    skb_ptr: *mut aya_ebpf::bindings::__sk_buff,
-    pkt: &dae_ebpf_common::ParsedPacket,
     l3_off: usize,
     is_wan: bool,
-    param: &DaeParam,
+    listener_l4: u8,
 ) -> i32 {
-    let ifindex = active_dae0_ifindex(param);
+    let param = PARAM.load();
+    let skb_ptr = ctx.as_ptr().cast::<aya_ebpf::bindings::__sk_buff>();
+    let ifindex = active_dae0_ifindex(&param);
     if ifindex == 0 {
         return TC_ACT_UNSPEC;
     }
@@ -531,7 +626,7 @@ fn redirect_skb_to_dae0(
 
     let cb = ctx.cb_mut();
     cb[0] = TPROXY_MARK;
-    cb[1] = u32::from(listener_l4proto_for_packet(pkt));
+    cb[1] = u32::from(listener_l4);
 
     if use_peer {
         unsafe { bpf_redirect_peer(ifindex, 0) as i32 }
@@ -540,13 +635,161 @@ fn redirect_skb_to_dae0(
     }
 }
 
-#[inline(always)]
-fn handle_tc_forward(ctx: TcContext, l3_off: usize, is_wan: bool) -> i32 {
-    let param = PARAM.load();
-    let rate = EVENT_RATE.load();
+#[inline(never)]
+fn try_lan_fib_redirect(
+    ctx: &TcContext,
+    skb_ptr: *mut aya_ebpf::bindings::__sk_buff,
+    pkt: &dae_ebpf_common::ParsedPacket,
+) -> Option<i32> {
+    let mut fib: BpfFibLookup = unsafe { core::mem::zeroed() };
+    fib.family = if pkt.ipver_mask == IPVER_MASK_V4 { 2 } else { 10 };
+    fib.l4_protocol = pkt.key.l4proto;
+    fib.sport = pkt.key.sport_be;
+    fib.dport = pkt.key.dport_be;
+    fib.ifindex = unsafe { (*skb_ptr).ifindex };
+    if fib.family == 2 {
+        fib.__bindgen_anon_3.ipv4_src = pkt.key.sip.words[3];
+        fib.__bindgen_anon_4.ipv4_dst = pkt.key.dip.words[3];
+    } else {
+        fib.__bindgen_anon_3.ipv6_src = pkt.key.sip.words;
+        fib.__bindgen_anon_4.ipv6_dst = pkt.key.dip.words;
+    }
+    let rc = unsafe {
+        bpf_fib_lookup(
+            ctx.as_ptr().cast(),
+            core::ptr::from_mut(&mut fib),
+            core::mem::size_of::<BpfFibLookup>() as i32,
+            0,
+        )
+    };
+    if rc == BPF_FIB_LKUP_RET_SUCCESS as i64 {
+        let _ = unsafe {
+            bpf_skb_store_bytes(
+                skb_ptr,
+                0,
+                fib.__bindgen_anon_6.__bindgen_anon_2.dmac.as_ptr().cast(),
+                6,
+                0,
+            )
+        };
+        let _ = unsafe {
+            bpf_skb_store_bytes(
+                skb_ptr,
+                6,
+                fib.__bindgen_anon_6.__bindgen_anon_2.smac.as_ptr().cast(),
+                6,
+                0,
+            )
+        };
+        unsafe { bpf_arena_atomic_add_u64(superblock_stat_offset(ARENA_STAT_FIB_REDIRECTS), 1) };
+        return Some(unsafe { bpf_redirect(fib.ifindex, 0) as i32 });
+    }
+    None
+}
 
+#[inline(always)]
+fn try_lan_sk_assign(
+    skb_ptr: *mut aya_ebpf::bindings::__sk_buff,
+    pkt: &dae_ebpf_common::ParsedPacket,
+) -> bool {
+    let key: u32 = if pkt.key.l4proto == IPPROTO_TCP {
+        if pkt.ipver_mask == IPVER_MASK_V4 { 0 } else { 2 }
+    } else if pkt.key.l4proto == IPPROTO_UDP {
+        1
+    } else {
+        return false;
+    };
+    let map_ptr = core::ptr::from_ref(&LISTEN_SOCKETS).cast_mut().cast();
+    let sk = unsafe {
+        bpf_map_lookup_elem(map_ptr, core::ptr::from_ref(&key).cast())
+            .cast::<aya_ebpf::bindings::bpf_sock>()
+    };
+    if sk.is_null() {
+        return false;
+    }
+    let assigned = unsafe { bpf_sk_assign(skb_ptr.cast(), sk.cast(), 0) } == 0;
+    let _ = unsafe { bpf_sk_release(sk.cast()) };
+    if assigned {
+        let _ = unsafe { bpf_skb_change_type(skb_ptr, PACKET_HOST) };
+        unsafe { bpf_arena_atomic_add_u64(superblock_stat_offset(ARENA_STAT_SK_ASSIGN), 1) };
+    }
+    assigned
+}
+
+#[inline(never)]
+fn lookup_cookie_pid_arena(cookie: u64, out_pid: *mut u32, out_pname: *mut [u8; 16]) -> bool {
+    if let Some(sc_ptr) = ARENA_SCRATCH.get_ptr_mut(0) {
+        let sc = unsafe { &mut *sc_ptr };
+        if unsafe { bpf_arena_lookup_cookie_sc(sc, cookie) }
+            && (sc.cookie_entry.flags & COOKIE_FLAG_HAS_PID) != 0
+        {
+            unsafe {
+                *out_pid = sc.cookie_entry.pid;
+                *out_pname = sc.cookie_entry.pname;
+                bpf_arena_atomic_add_u64(superblock_stat_offset(ARENA_STAT_COOKIE_HITS), 1);
+            }
+            return true;
+        }
+    }
+    if let Some(info) = unsafe { COOKIE_PID.get(&cookie) } {
+        unsafe {
+            *out_pid = info.pid;
+            *out_pname = info.pname;
+        }
+        return true;
+    }
+    false
+}
+
+#[inline(never)]
+fn persist_arena_sc_and_map(now_ms: u64) -> bool {
+    let Some(sc_ptr) = ARENA_SCRATCH.get_ptr_mut(0) else {
+        return false;
+    };
+    let sc = unsafe { &mut *sc_ptr };
+    let arena_ok = unsafe { bpf_arena_upsert_conn_sc(sc, now_ms, 300_000) };
+    let map_ok = CONN_STATE
+        .insert(&sc.tuple_key, &sc.conn_state, u64::from(BPF_ANY))
+        .is_ok();
+    arena_ok || map_ok
+}
+
+#[inline(never)]
+fn upsert_arena_sc_only(now_ms: u64) -> bool {
+    let Some(sc_ptr) = ARENA_SCRATCH.get_ptr_mut(0) else {
+        return false;
+    };
+    let sc = unsafe { &mut *sc_ptr };
+    unsafe { bpf_arena_upsert_conn_sc(sc, now_ms, 300_000) }
+}
+
+#[inline(never)]
+fn emit_scratch_event(now: u64, event_type: u32) {
+    let Some(r_ptr) = ROUTE_SCRATCH.get_ptr_mut(0) else {
+        return;
+    };
+    let Some(sc_ptr) = ARENA_SCRATCH.get_ptr_mut(0) else {
+        return;
+    };
+    let r = unsafe { &*r_ptr };
+    let sc = unsafe { &*sc_ptr };
+    emit_event(now, event_type, r.pid, r.pname, &sc.tuple_key, r.outbound);
+}
+
+#[inline(never)]
+fn tc_step1_parse_and_fastpath(
+    ctx: &TcContext,
+    l3_off: usize,
+    is_wan: bool,
+    now: u64,
+    now_ms: u64,
+) -> i32 {
+    if unsafe { bpf_arena_load_u32(ARENA_SUPERBLOCK_OFFSET + 12) } != 0 {
+        return TC_ACT_UNSPEC;
+    }
+
+    let param = PARAM.load();
     let skb_ptr = ctx.as_ptr().cast::<aya_ebpf::bindings::__sk_buff>();
-    // Prevent loop: packets explicitly marked by `dae-rs` userspace outbound sockets bypass interception.
     if is_wan && param.dae_socket_mark != 0 && unsafe { (*skb_ptr).mark } == param.dae_socket_mark {
         return TC_ACT_UNSPEC;
     }
@@ -555,19 +798,77 @@ fn handle_tc_forward(ctx: TcContext, l3_off: usize, is_wan: bool) -> i32 {
     let pull = if len < 128 { len } else { 128 };
     let _ = unsafe { bpf_skb_pull_data(skb_ptr, pull) };
 
-    let Some(pkt) = parse_packet_direct(ctx.data(), ctx.data_end(), l3_off) else {
+    let Some(r_ptr) = ROUTE_SCRATCH.get_ptr_mut(0) else {
+        return TC_ACT_UNSPEC;
+    };
+    let Some(parsed) = parse_packet_direct(ctx.data(), ctx.data_end(), l3_off) else {
         bump_stat(BPF_STAT_PARSE_UNSUPPORTED_L4);
         return TC_ACT_UNSPEC;
     };
+    let l4_listener = listener_l4proto_for_packet(&parsed);
+    let is_tcp = parsed.key.l4proto == IPPROTO_TCP;
+    let is_new_syn = is_tcp && is_tcp_pure_syn(parsed.tcp_flags);
+    let is_fin_rst = is_tcp && is_tcp_fin_or_rst(parsed.tcp_flags);
+    let r = unsafe { &mut *r_ptr };
+    r.pkt = parsed;
+    r.l4_listener = l4_listener;
 
-    let now = unsafe { bpf_ktime_get_ns() };
-    let is_tcp = pkt.key.l4proto == IPPROTO_TCP;
-    let is_new_syn = is_tcp && is_tcp_pure_syn(pkt.tcp_flags);
-    let is_fin_rst = is_tcp && is_tcp_fin_or_rst(pkt.tcp_flags);
+    let Some(sc_ptr) = ARENA_SCRATCH.get_ptr_mut(0) else {
+        return TC_ACT_UNSPEC;
+    };
+    let sc = unsafe { &mut *sc_ptr };
+    sc.tuple_key = r.pkt.key;
 
-    // 1. Check existing connection state fast path.
-    if let Some(st_ptr) = CONN_STATE.get_ptr_mut(&pkt.key) {
-        // SAFETY: Short-lived non-aliasing read/update on `CONN_STATE` entry.
+    // 1. Check existing connection state fast path (Arena Krapivin Funnel Hash primary).
+    if unsafe { bpf_arena_lookup_conn_sc(sc, &r.pkt.key) } {
+        let expired = if is_tcp {
+            sc.conn_state.tcp_state == TCP_STATE_CLOSING
+                && now > sc.conn_state.last_seen_ns
+                && now - sc.conn_state.last_seen_ns > TCP_CLOSING_TIMEOUT_NS
+        } else {
+            now > sc.conn_state.last_seen_ns
+                && now - sc.conn_state.last_seen_ns > UDP_CONN_TIMEOUT_NS
+        };
+        let rebind_new_syn = is_new_syn
+            && (sc.conn_state.tcp_state == TCP_STATE_CLOSING
+                || sc.conn_state.datapath_generation != param.datapath_generation);
+        if !expired && !rebind_new_syn {
+            if is_fin_rst || now.saturating_sub(sc.conn_state.last_seen_ns) > LAZY_TS_REFRESH_NS {
+                sc.conn_state.last_seen_ns = now;
+                if is_fin_rst {
+                    sc.conn_state.tcp_state = TCP_STATE_CLOSING;
+                }
+                let _ = upsert_arena_sc_only(now_ms);
+            }
+            let meta = sc.conn_state.meta;
+            if meta.has_routing == 0 {
+                return TC_ACT_UNSPEC;
+            }
+            if meta.outbound == OUTBOUND_BLOCK {
+                return TC_ACT_SHOT;
+            }
+            if meta.outbound == OUTBOUND_DIRECT && (!is_wan || meta.mark == 0) {
+                ctx.skb.set_mark(meta.mark);
+                if !is_wan
+                    && l3_off == ETH_HLEN
+                    && unsafe { bpf_arena_load_u8(ARENA_SUPERBLOCK_OFFSET + 20) } != 0
+                    && let Some(rc) = try_lan_fib_redirect(ctx, skb_ptr, &r.pkt)
+                {
+                    return rc;
+                }
+                return TC_ACT_UNSPEC;
+            }
+            if !is_wan
+                && unsafe { bpf_arena_load_u8(ARENA_SUPERBLOCK_OFFSET + 21) } != 0
+                && try_lan_sk_assign(skb_ptr, &r.pkt)
+            {
+                return TC_ACT_OK;
+            }
+            let rate = EVENT_RATE.load();
+            publish_redirect_track(skb_ptr, &r.pkt, is_wan, now, rate.redirect_rebind_stale_ns);
+            return STEP_DO_REDIRECT_DAE0;
+        }
+    } else if let Some(st_ptr) = CONN_STATE.get_ptr_mut(&r.pkt.key) {
         let cached = unsafe {
             let st = &mut *st_ptr;
             let expired = if is_tcp {
@@ -592,7 +893,6 @@ fn handle_tc_forward(ctx: TcContext, l3_off: usize, is_wan: bool) -> i32 {
                 Some(st.meta)
             }
         };
-
         if let Some(meta) = cached {
             if meta.has_routing == 0 {
                 return TC_ACT_UNSPEC;
@@ -604,102 +904,188 @@ fn handle_tc_forward(ctx: TcContext, l3_off: usize, is_wan: bool) -> i32 {
                 ctx.skb.set_mark(meta.mark);
                 return TC_ACT_UNSPEC;
             }
-            publish_redirect_track(skb_ptr, &pkt, is_wan, now, rate.redirect_rebind_stale_ns);
-            return redirect_skb_to_dae0(ctx, skb_ptr, &pkt, l3_off, is_wan, &param);
+            let rate = EVENT_RATE.load();
+            publish_redirect_track(skb_ptr, &r.pkt, is_wan, now, rate.redirect_rebind_stale_ns);
+            return STEP_DO_REDIRECT_DAE0;
         }
-        let _ = CONN_STATE.remove(&pkt.key);
+        let _ = CONN_STATE.remove(&r.pkt.key);
     } else if is_tcp && !is_new_syn {
-        // Pre-existing established TCP connection without cached state passes through cleanly.
         bump_stat(BPF_STAT_STATELESS_TCP_PASSTHROUGH);
         return TC_ACT_UNSPEC;
     }
 
-    // 2. First packet (TCP SYN or new UDP flow): resolve process identity on WAN egress.
+    STEP_NEED_SLOW_PATH
+}
+
+#[inline(never)]
+fn tc_step2_cookie_and_classify(ctx: &TcContext, is_wan: bool) -> i32 {
+    let param = PARAM.load();
+    let Some(r_ptr) = ROUTE_SCRATCH.get_ptr_mut(0) else {
+        return TC_ACT_UNSPEC;
+    };
+    let r = unsafe { &mut *r_ptr };
+
     let cookie = unsafe { bpf_get_socket_cookie(ctx.as_ptr()) };
-    let mut pname = [0u8; 16];
-    let mut pid = 0u32;
-    if cookie != 0
-        && let Some(info) = unsafe { COOKIE_PID.get(&cookie) }
-    {
-        pid = info.pid;
-        pname = info.pname;
+    r.pid = 0;
+    r.pname = [0u8; 16];
+    if cookie != 0 {
+        let _ = lookup_cookie_pid_arena(cookie, &raw mut r.pid, &raw mut r.pname);
     }
-    if is_wan && param.control_plane_pid != 0 && pid == param.control_plane_pid {
+    let ctrl_pid = {
+        let p = unsafe { bpf_arena_load_u32(ARENA_SUPERBLOCK_OFFSET + 24) };
+        if p != 0 { p } else { param.control_plane_pid }
+    };
+    if is_wan && ctrl_pid != 0 && r.pid == ctrl_pid {
         return TC_ACT_UNSPEC;
     }
 
-    // 3. Classify via Merged LPM Bitmaps + 64B Cacheline `bpf_loop`.
-    let verdict = classify_first_packet(&pkt, &pname, is_wan);
-    if verdict.outbound == OUTBOUND_BLOCK {
+    let verdict = classify_first_packet(&r.pkt, &r.pname, is_wan);
+    r.outbound = verdict.outbound;
+    r.mark = verdict.mark;
+    r.must = verdict.must;
+    r.verdict_encoded_slot = verdict.encoded_slot;
+    STEP_NEED_SLOW_PATH
+}
+
+#[inline(never)]
+fn tc_step3_commit_and_act(
+    ctx: &TcContext,
+    l3_off: usize,
+    is_wan: bool,
+    now: u64,
+    now_ms: u64,
+) -> i32 {
+    let param = PARAM.load();
+    let rate = EVENT_RATE.load();
+    let skb_ptr = ctx.as_ptr().cast::<aya_ebpf::bindings::__sk_buff>();
+    let Some(sc_ptr) = ARENA_SCRATCH.get_ptr_mut(0) else {
+        return TC_ACT_UNSPEC;
+    };
+    let Some(r_ptr) = ROUTE_SCRATCH.get_ptr_mut(0) else {
+        return TC_ACT_UNSPEC;
+    };
+    let sc = unsafe { &mut *sc_ptr };
+    let r = unsafe { &mut *r_ptr };
+
+    let is_tcp = sc.tuple_key.l4proto == IPPROTO_TCP;
+    let is_fin_rst = is_tcp && is_tcp_fin_or_rst(r.pkt.tcp_flags);
+
+    if r.outbound == OUTBOUND_BLOCK {
+        sc.conn_state.last_seen_ns = now;
+        sc.conn_state.meta = RoutingMeta::published(OUTBOUND_BLOCK, 0, r.must, r.pkt.dscp);
+        sc.conn_state.pid = r.pid;
+        sc.conn_state.datapath_generation = param.datapath_generation;
+        sc.conn_state.is_wan_ingress_direction = 0;
+        sc.conn_state.tcp_state = TCP_STATE_ACTIVE;
+        sc.conn_state.mac = r.pkt.smac;
+        sc.conn_state.routing_epoch_slot = r.verdict_encoded_slot;
+        sc.conn_state.direct_passthrough = 0;
+        sc.conn_state.pname = r.pname;
+        sc.conn_state.pad = [0; 8];
+        let _ = upsert_arena_sc_only(now_ms);
         if rate.window_ns > 0 {
-            emit_event(now, DAE_EVENT_BLOCKED, pid, pname, &pkt.key, verdict.outbound);
+            emit_scratch_event(now, DAE_EVENT_BLOCKED);
         }
         return TC_ACT_SHOT;
     }
-    if is_wan && !outbound_is_alive(verdict.outbound, &pkt) {
+    if is_wan && !outbound_is_alive(r.outbound, &r.pkt) {
         if rate.window_ns > 0 {
-            emit_event(
-                now,
-                DAE_EVENT_BLOCKED_NOT_ALIVE,
-                pid,
-                pname,
-                &pkt.key,
-                verdict.outbound,
-            );
+            emit_scratch_event(now, DAE_EVENT_BLOCKED_NOT_ALIVE);
         }
         return TC_ACT_SHOT;
     }
 
-    let direct_pass = verdict.outbound == OUTBOUND_DIRECT && (!is_wan || verdict.mark == 0);
-    let st = ConnState {
-        last_seen_ns: now,
-        meta: RoutingMeta::published(verdict.outbound, verdict.mark, verdict.must, pkt.dscp),
-        pid,
-        datapath_generation: param.datapath_generation,
-        is_wan_ingress_direction: 0,
-        tcp_state: if is_fin_rst {
-            TCP_STATE_CLOSING
-        } else {
-            TCP_STATE_ACTIVE
-        },
-        mac: pkt.smac,
-        routing_epoch_slot: verdict.encoded_slot,
-        direct_passthrough: u8::from(direct_pass),
-        pname,
-        pad: [0; 8],
+    let direct_pass = r.outbound == OUTBOUND_DIRECT && (!is_wan || r.mark == 0);
+    sc.conn_state.last_seen_ns = now;
+    sc.conn_state.meta = RoutingMeta::published(r.outbound, r.mark, r.must, r.pkt.dscp);
+    sc.conn_state.pid = r.pid;
+    sc.conn_state.datapath_generation = param.datapath_generation;
+    sc.conn_state.is_wan_ingress_direction = 0;
+    sc.conn_state.tcp_state = if is_fin_rst {
+        TCP_STATE_CLOSING
+    } else {
+        TCP_STATE_ACTIVE
     };
-    if CONN_STATE.insert(&pkt.key, &st, u64::from(BPF_ANY)).is_err() {
+    sc.conn_state.mac = r.pkt.smac;
+    sc.conn_state.routing_epoch_slot = r.verdict_encoded_slot;
+    sc.conn_state.direct_passthrough = u8::from(direct_pass);
+    sc.conn_state.pname = r.pname;
+    sc.conn_state.pad = [0; 8];
+    if !persist_arena_sc_and_map(now_ms) {
         bump_stat(if is_tcp {
             BPF_STAT_TCP_CONN_OVERFLOW
         } else {
             BPF_STAT_UDP_CONN_OVERFLOW
         });
         if direct_pass {
-            ctx.skb.set_mark(verdict.mark);
+            ctx.skb.set_mark(r.mark);
             return TC_ACT_UNSPEC;
         }
         return TC_ACT_SHOT;
     }
 
     if direct_pass {
-        ctx.skb.set_mark(verdict.mark);
+        ctx.skb.set_mark(r.mark);
+        if !is_wan
+            && l3_off == ETH_HLEN
+            && unsafe { bpf_arena_load_u8(ARENA_SUPERBLOCK_OFFSET + 20) } != 0
+            && let Some(rc) = try_lan_fib_redirect(ctx, skb_ptr, &r.pkt)
+        {
+            return rc;
+        }
         return TC_ACT_UNSPEC;
     }
 
-    let handoff = RoutingHandoffEntry {
-        last_seen_ns: now,
-        meta: st.meta,
-        pid,
-        datapath_generation: param.datapath_generation,
-        routing_epoch_slot: verdict.encoded_slot,
-        pad0: 0,
-        mac: pkt.smac,
-        pad1: [0; 2],
-        pname,
-    };
-    let _ = ROUTING_HANDOFF.insert(&pkt.key, &handoff, u64::from(BPF_ANY));
-    publish_redirect_track(skb_ptr, &pkt, is_wan, now, rate.redirect_rebind_stale_ns);
-    redirect_skb_to_dae0(ctx, skb_ptr, &pkt, l3_off, is_wan, &param)
+    r.handoff.last_seen_ns = now;
+    r.handoff.meta = sc.conn_state.meta;
+    r.handoff.pid = r.pid;
+    r.handoff.datapath_generation = param.datapath_generation;
+    r.handoff.routing_epoch_slot = r.verdict_encoded_slot;
+    r.handoff.pad0 = 0;
+    r.handoff.mac = r.pkt.smac;
+    r.handoff.pad1 = [0; 2];
+    r.handoff.pname = r.pname;
+    let _ = ROUTING_HANDOFF.insert(&sc.tuple_key, &r.handoff, u64::from(BPF_ANY));
+    if !is_wan
+        && unsafe { bpf_arena_load_u8(ARENA_SUPERBLOCK_OFFSET + 21) } != 0
+        && try_lan_sk_assign(skb_ptr, &r.pkt)
+    {
+        return TC_ACT_OK;
+    }
+    publish_redirect_track(skb_ptr, &r.pkt, is_wan, now, rate.redirect_rebind_stale_ns);
+    STEP_DO_REDIRECT_DAE0
+}
+
+#[inline(always)]
+fn handle_tc_forward(ctx: TcContext, l3_off: usize, is_wan: bool) -> i32 {
+    anchor_arena_map(core::ptr::from_ref(&DAE_ARENA));
+    let now = unsafe { bpf_ktime_get_ns() };
+    let now_ms = now / 1_000_000;
+
+    let rc1 = tc_step1_parse_and_fastpath(&ctx, l3_off, is_wan, now, now_ms);
+    if rc1 == STEP_DO_REDIRECT_DAE0 {
+        let l4 = ROUTE_SCRATCH
+            .get_ptr_mut(0)
+            .map_or(0, |p| unsafe { (*p).l4_listener });
+        return redirect_skb_to_dae0(ctx, l3_off, is_wan, l4);
+    }
+    if rc1 != STEP_NEED_SLOW_PATH {
+        return rc1;
+    }
+
+    let rc2 = tc_step2_cookie_and_classify(&ctx, is_wan);
+    if rc2 != STEP_NEED_SLOW_PATH {
+        return rc2;
+    }
+
+    let rc3 = tc_step3_commit_and_act(&ctx, l3_off, is_wan, now, now_ms);
+    if rc3 == STEP_DO_REDIRECT_DAE0 {
+        let l4 = ROUTE_SCRATCH
+            .get_ptr_mut(0)
+            .map_or(0, |p| unsafe { (*p).l4_listener });
+        return redirect_skb_to_dae0(ctx, l3_off, is_wan, l4);
+    }
+    rc3
 }
 
 #[inline(always)]
@@ -891,7 +1277,63 @@ pub fn tc_direct_stats_egress(ctx: TcContext) -> i32 {
     TC_ACT_UNSPEC
 }
 
-// --- Cgroup v2 Socket Cookie -> Process Name Trackers ---
+// --- Cgroup v2 Socket Cookie Trackers, Local Short-Circuit & Passive `tcp_sock` Telemetry ---
+
+#[inline(always)]
+fn is_loopback_v4(ip_be: u32) -> bool {
+    (ip_be.to_ne_bytes()[0]) == 127
+}
+
+#[inline(always)]
+fn is_loopback_v6(ip6: [u32; 4]) -> bool {
+    ip6[0] == 0 && ip6[1] == 0 && ip6[2] == 0 && ip6[3] == u32::from_be(1)
+}
+
+#[inline(always)]
+fn record_socket_cookie_arena(
+    cookie: u64,
+    orig_dip: Ip6AddrBytes,
+    orig_dport_be: u16,
+    family: u8,
+    l4proto: u8,
+    shortcircuit: bool,
+) {
+    if cookie == 0 {
+        return;
+    }
+    let now = unsafe { bpf_ktime_get_ns() };
+    let pid = (bpf_get_current_pid_tgid() >> 32) as u32;
+    let pname = bpf_get_current_comm().unwrap_or([0u8; 16]);
+    let entry = PidPname {
+        last_seen_ns: now,
+        pid,
+        pad: 0,
+        pname,
+    };
+    let _ = COOKIE_PID.insert(&cookie, &entry, u64::from(BPF_ANY));
+
+    let mut flags = COOKIE_FLAG_HAS_PID;
+    if shortcircuit {
+        flags |= COOKIE_FLAG_SHORTCIRCUIT;
+    }
+    if let Some(sc_ptr) = ARENA_SCRATCH.get_ptr_mut(0) {
+        let sc = unsafe { &mut *sc_ptr };
+        sc.cookie_entry = ArenaCookieEntry {
+            cookie,
+            orig_dip,
+            orig_dport_be,
+            family,
+            l4proto,
+            pid,
+            pname,
+            meta: unsafe { core::mem::zeroed() },
+            telemetry_slot_id: TELEMETRY_SLOT_NONE,
+            flags,
+            pad: [0; 4],
+        };
+        let _ = unsafe { bpf_arena_upsert_cookie_sc(sc, now / 1_000_000) };
+    }
+}
 
 #[inline(always)]
 fn record_socket_cookie(cookie: u64) {
@@ -902,19 +1344,12 @@ fn record_socket_cookie(cookie: u64) {
         unsafe { (*ptr).last_seen_ns = bpf_ktime_get_ns() };
         return;
     }
-    let pid = (bpf_get_current_pid_tgid() >> 32) as u32;
-    let pname = bpf_get_current_comm().unwrap_or([0u8; 16]);
-    let entry = PidPname {
-        last_seen_ns: unsafe { bpf_ktime_get_ns() },
-        pid,
-        pad: 0,
-        pname,
-    };
-    let _ = COOKIE_PID.insert(&cookie, &entry, u64::from(BPF_ANY));
+    record_socket_cookie_arena(cookie, unsafe { core::mem::zeroed() }, 0, 0, 0, false);
 }
 
 #[cgroup_sock(sock_create)]
 pub fn cg_sock_create(ctx: SockContext) -> i32 {
+    anchor_arena_map(core::ptr::from_ref(&DAE_ARENA));
     let cookie = unsafe { bpf_get_socket_cookie(ctx.as_ptr()) };
     record_socket_cookie(cookie);
     1
@@ -931,30 +1366,330 @@ pub fn cg_sock_release(ctx: SockContext) -> i32 {
 
 #[cgroup_sock_addr(connect4)]
 pub fn cg_connect4(ctx: SockAddrContext) -> i32 {
+    anchor_arena_map(core::ptr::from_ref(&DAE_ARENA));
     let cookie = unsafe { bpf_get_socket_cookie(ctx.as_ptr()) };
-    record_socket_cookie(cookie);
+    let sa = ctx.sock_addr;
+    let orig_ip4 = unsafe { core::ptr::read_volatile(&raw const (*sa).user_ip4) };
+    let orig_port_be = unsafe { core::ptr::read_volatile(&raw const (*sa).user_port) } as u16;
+    let orig_dip = Ip6AddrBytes::from_ipv4_be(orig_ip4);
+
+    let sc_port_be = unsafe { bpf_arena_load_u16(ARENA_SUPERBLOCK_OFFSET + 16) };
+    let ctrl_pid = unsafe { bpf_arena_load_u32(ARENA_SUPERBLOCK_OFFSET + 24) };
+    let cur_pid = (bpf_get_current_pid_tgid() >> 32) as u32;
+    let should_sc = sc_port_be != 0
+        && cur_pid != 0
+        && (ctrl_pid == 0 || cur_pid != ctrl_pid)
+        && !is_loopback_v4(orig_ip4)
+        && orig_ip4 != 0;
+
+    record_socket_cookie_arena(cookie, orig_dip, orig_port_be, 2, IPPROTO_TCP, should_sc);
+    if should_sc {
+        unsafe {
+            core::ptr::write_volatile(&raw mut (*sa).user_ip4, u32::from_be_bytes([127, 0, 0, 1]));
+            core::ptr::write_volatile(&raw mut (*sa).user_port, u32::from(sc_port_be));
+        }
+    }
     1
 }
 
 #[cgroup_sock_addr(connect6)]
 pub fn cg_connect6(ctx: SockAddrContext) -> i32 {
+    anchor_arena_map(core::ptr::from_ref(&DAE_ARENA));
     let cookie = unsafe { bpf_get_socket_cookie(ctx.as_ptr()) };
-    record_socket_cookie(cookie);
+    let sa = ctx.sock_addr;
+    let orig_ip6 = unsafe { core::ptr::read_volatile(&raw const (*sa).user_ip6) };
+    let orig_port_be = unsafe { core::ptr::read_volatile(&raw const (*sa).user_port) } as u16;
+    let orig_dip = Ip6AddrBytes { words: orig_ip6 };
+
+    let sc_port_be = unsafe { bpf_arena_load_u16(ARENA_SUPERBLOCK_OFFSET + 16) };
+    let ctrl_pid = unsafe { bpf_arena_load_u32(ARENA_SUPERBLOCK_OFFSET + 24) };
+    let cur_pid = (bpf_get_current_pid_tgid() >> 32) as u32;
+    let should_sc = sc_port_be != 0
+        && cur_pid != 0
+        && (ctrl_pid == 0 || cur_pid != ctrl_pid)
+        && !is_loopback_v6(orig_ip6);
+
+    record_socket_cookie_arena(cookie, orig_dip, orig_port_be, 10, IPPROTO_TCP, should_sc);
+    if should_sc {
+        unsafe {
+            (*sa).user_ip6[0] = 0;
+            (*sa).user_ip6[1] = 0;
+            (*sa).user_ip6[2] = 0;
+            (*sa).user_ip6[3] = u32::from_be(1);
+            (*sa).user_port = u32::from(sc_port_be);
+        }
+    }
     1
 }
 
 #[cgroup_sock_addr(sendmsg4)]
 pub fn cg_sendmsg4(ctx: SockAddrContext) -> i32 {
+    anchor_arena_map(core::ptr::from_ref(&DAE_ARENA));
     let cookie = unsafe { bpf_get_socket_cookie(ctx.as_ptr()) };
-    record_socket_cookie(cookie);
+    let sa = ctx.sock_addr;
+    let orig_ip4 = unsafe { core::ptr::read_volatile(&raw const (*sa).user_ip4) };
+    let orig_port_be = unsafe { core::ptr::read_volatile(&raw const (*sa).user_port) } as u16;
+    let udp_sc_be = unsafe { bpf_arena_load_u16(ARENA_SUPERBLOCK_OFFSET + 18) };
+    let ctrl_pid = unsafe { bpf_arena_load_u32(ARENA_SUPERBLOCK_OFFSET + 24) };
+    let cur_pid = (bpf_get_current_pid_tgid() >> 32) as u32;
+    let should_sc = udp_sc_be != 0
+        && cur_pid != 0
+        && (ctrl_pid == 0 || cur_pid != ctrl_pid)
+        && !is_loopback_v4(orig_ip4)
+        && orig_ip4 != 0;
+    record_socket_cookie_arena(
+        cookie,
+        Ip6AddrBytes::from_ipv4_be(orig_ip4),
+        orig_port_be,
+        2,
+        IPPROTO_UDP,
+        should_sc,
+    );
+    if should_sc {
+        unsafe {
+            core::ptr::write_volatile(&raw mut (*sa).user_ip4, u32::from_be_bytes([127, 0, 0, 1]));
+            core::ptr::write_volatile(&raw mut (*sa).user_port, u32::from(udp_sc_be));
+        }
+    }
     1
 }
 
 #[cgroup_sock_addr(sendmsg6)]
 pub fn cg_sendmsg6(ctx: SockAddrContext) -> i32 {
+    anchor_arena_map(core::ptr::from_ref(&DAE_ARENA));
     let cookie = unsafe { bpf_get_socket_cookie(ctx.as_ptr()) };
-    record_socket_cookie(cookie);
+    let sa = ctx.sock_addr;
+    let orig_ip6 = unsafe { core::ptr::read_volatile(&raw const (*sa).user_ip6) };
+    let orig_port_be = unsafe { core::ptr::read_volatile(&raw const (*sa).user_port) } as u16;
+    let udp_sc_be = unsafe { bpf_arena_load_u16(ARENA_SUPERBLOCK_OFFSET + 18) };
+    let ctrl_pid = unsafe { bpf_arena_load_u32(ARENA_SUPERBLOCK_OFFSET + 24) };
+    let cur_pid = (bpf_get_current_pid_tgid() >> 32) as u32;
+    let should_sc = udp_sc_be != 0
+        && cur_pid != 0
+        && (ctrl_pid == 0 || cur_pid != ctrl_pid)
+        && !is_loopback_v6(orig_ip6);
+    record_socket_cookie_arena(
+        cookie,
+        Ip6AddrBytes { words: orig_ip6 },
+        orig_port_be,
+        10,
+        IPPROTO_UDP,
+        should_sc,
+    );
+    if should_sc {
+        unsafe {
+            (*sa).user_ip6[0] = 0;
+            (*sa).user_ip6[1] = 0;
+            (*sa).user_ip6[2] = 0;
+            (*sa).user_ip6[3] = u32::from_be(1);
+            (*sa).user_port = u32::from(udp_sc_be);
+        }
+    }
     1
+}
+
+#[cgroup_sock_addr(recvmsg4)]
+pub fn cg_recvmsg4(ctx: SockAddrContext) -> i32 {
+    anchor_arena_map(core::ptr::from_ref(&DAE_ARENA));
+    let cookie = unsafe { bpf_get_socket_cookie(ctx.as_ptr()) };
+    if cookie != 0
+        && let Some(sc_ptr) = ARENA_SCRATCH.get_ptr_mut(0)
+    {
+        let sc = unsafe { &mut *sc_ptr };
+        if unsafe { bpf_arena_lookup_cookie_sc(sc, cookie) }
+            && (sc.cookie_entry.flags & COOKIE_FLAG_SHORTCIRCUIT) != 0
+            && sc.cookie_entry.l4proto == IPPROTO_UDP
+            && sc.cookie_entry.family == 2
+        {
+            let sa = ctx.sock_addr;
+            unsafe {
+                core::ptr::write_volatile(&raw mut (*sa).user_ip4, sc.cookie_entry.orig_dip.words[3]);
+                core::ptr::write_volatile(&raw mut (*sa).user_port, u32::from(sc.cookie_entry.orig_dport_be));
+            }
+        }
+    }
+    1
+}
+
+#[cgroup_sock_addr(recvmsg6)]
+pub fn cg_recvmsg6(ctx: SockAddrContext) -> i32 {
+    anchor_arena_map(core::ptr::from_ref(&DAE_ARENA));
+    let cookie = unsafe { bpf_get_socket_cookie(ctx.as_ptr()) };
+    if cookie != 0
+        && let Some(sc_ptr) = ARENA_SCRATCH.get_ptr_mut(0)
+    {
+        let sc = unsafe { &mut *sc_ptr };
+        if unsafe { bpf_arena_lookup_cookie_sc(sc, cookie) }
+            && (sc.cookie_entry.flags & COOKIE_FLAG_SHORTCIRCUIT) != 0
+            && sc.cookie_entry.l4proto == IPPROTO_UDP
+            && sc.cookie_entry.family == 10
+        {
+            let sa = ctx.sock_addr;
+            unsafe {
+                (*sa).user_ip6[0] = sc.cookie_entry.orig_dip.words[0];
+                (*sa).user_ip6[1] = sc.cookie_entry.orig_dip.words[1];
+                (*sa).user_ip6[2] = sc.cookie_entry.orig_dip.words[2];
+                (*sa).user_ip6[3] = sc.cookie_entry.orig_dip.words[3];
+                (*sa).user_port = u32::from(sc.cookie_entry.orig_dport_be);
+            }
+        }
+    }
+    1
+}
+
+// --- `sock_ops` Passive `tcp_sock` Telemetry + Local `PROXY_SOCKHASH` `sk_msg` Short-Circuit ---
+
+#[sock_ops]
+pub fn dae_sock_ops(ctx: SockOpsContext) -> u32 {
+    anchor_arena_map(core::ptr::from_ref(&DAE_ARENA));
+    let op = ctx.op();
+    let cookie = unsafe { bpf_get_socket_cookie(ctx.as_ptr()) };
+
+    // 1. Passive `tcp_sock` telemetry -> `ArenaTelemetryTable` (zero syscalls).
+    if cookie != 0
+        && let Some(sc_ptr) = ARENA_SCRATCH.get_ptr_mut(0)
+    {
+        let sc = unsafe { &mut *sc_ptr };
+        if unsafe { bpf_arena_lookup_cookie_sc(sc, cookie) }
+            && sc.cookie_entry.telemetry_slot_id != TELEMETRY_SLOT_NONE
+        {
+            let tbase = telemetry_slot_offset(sc.cookie_entry.telemetry_slot_id);
+            if op == BPF_SOCK_OPS_ACTIVE_ESTABLISHED_CB {
+                let flags = (BPF_SOCK_OPS_RTT_CB_FLAG
+                    | BPF_SOCK_OPS_RETRANS_CB_FLAG
+                    | BPF_SOCK_OPS_STATE_CB_FLAG) as i32;
+                let _ = ctx.set_cb_flags(flags);
+                let srtt = u64::from(unsafe { core::ptr::read_volatile(&raw const (*ctx.ops).srtt_us) } >> 3);
+                unsafe {
+                    bpf_arena_atomic_add_u64(tbase + 32, 1); // conn_ok
+                    if srtt > 0 {
+                        bpf_arena_atomic_add_u64(tbase, srtt);
+                        bpf_arena_atomic_add_u64(tbase + 8, 1);
+                    }
+                }
+            } else if op == BPF_SOCK_OPS_RTT_CB {
+                let srtt = u64::from(unsafe { core::ptr::read_volatile(&raw const (*ctx.ops).srtt_us) } >> 3);
+                if srtt > 0 {
+                    unsafe {
+                        bpf_arena_atomic_add_u64(tbase, srtt);
+                        bpf_arena_atomic_add_u64(tbase + 8, 1);
+                        bpf_arena_atomic_add_u64(superblock_stat_offset(ARENA_STAT_SOCKOPS_RTT), 1);
+                    }
+                }
+            } else if op == BPF_SOCK_OPS_RETRANS_CB {
+                unsafe {
+                    bpf_arena_atomic_add_u64(tbase + 16, 1); // retrans_count
+                    bpf_arena_atomic_add_u64(superblock_stat_offset(ARENA_STAT_SOCKOPS_RETRANS), 1);
+                }
+            } else if op == BPF_SOCK_OPS_STATE_CB {
+                // `args[1] == TCP_CLOSE (7)` before any RTT sample records a connection error.
+                let new_state = ctx.arg(1);
+                if new_state == 7 && unsafe { bpf_arena_load_u64_rel(tbase + 8) } == 0 {
+                    unsafe { bpf_arena_atomic_add_u64(tbase + 40, 1) }; // conn_err
+                }
+            }
+        }
+    }
+
+    // 2. Local loopback short-circuit splice registration into `PROXY_SOCKHASH`.
+    if op == BPF_SOCK_OPS_ACTIVE_ESTABLISHED_CB || op == BPF_SOCK_OPS_PASSIVE_ESTABLISHED_CB {
+        let sc_port_be = unsafe { bpf_arena_load_u16(ARENA_SUPERBLOCK_OFFSET + 16) };
+        if sc_port_be != 0 {
+            let family = ctx.family();
+            let lport_be = (ctx.local_port() as u16).to_be();
+            let rport_be = (ctx.remote_port() >> 16) as u16;
+            if lport_be == sc_port_be || rport_be == sc_port_be {
+                let mut key = if family == 2 {
+                    let lip = ctx.local_ip4();
+                    let rip = ctx.remote_ip4();
+                    if !is_loopback_v4(lip) || !is_loopback_v4(rip) {
+                        return 1;
+                    }
+                    TuplesKey {
+                        sip: Ip6AddrBytes::from_ipv4_be(lip),
+                        dip: Ip6AddrBytes::from_ipv4_be(rip),
+                        sport_be: lport_be,
+                        dport_be: rport_be,
+                        l4proto: IPPROTO_TCP,
+                        pad: [0; 3],
+                    }
+                } else if family == 10 {
+                    let lip = ctx.local_ip6();
+                    let rip = ctx.remote_ip6();
+                    if !is_loopback_v6(lip) || !is_loopback_v6(rip) {
+                        return 1;
+                    }
+                    TuplesKey {
+                        sip: Ip6AddrBytes { words: lip },
+                        dip: Ip6AddrBytes { words: rip },
+                        sport_be: lport_be,
+                        dport_be: rport_be,
+                        l4proto: IPPROTO_TCP,
+                        pad: [0; 3],
+                    }
+                } else {
+                    return 1;
+                };
+                let map_ptr = core::ptr::from_ref(&PROXY_SOCKHASH).cast_mut().cast();
+                let _ = unsafe {
+                    bpf_sock_hash_update(
+                        ctx.ops,
+                        map_ptr,
+                        core::ptr::from_mut(&mut key).cast(),
+                        u64::from(BPF_ANY),
+                    )
+                };
+            }
+        }
+    }
+    1
+}
+
+#[inline(always)]
+unsafe fn bpf_arena_load_u64_rel(rel_off: u32) -> u64 {
+    unsafe { dae_ebpf_common::bpf_arena_load_u64(rel_off) }
+}
+
+#[sk_msg]
+pub fn dae_proxy_sk_msg(ctx: SkMsgContext) -> u32 {
+    anchor_arena_map(core::ptr::from_ref(&DAE_ARENA));
+    let md = ctx.msg;
+    let family = unsafe { core::ptr::read_volatile(&raw const (*md).family) };
+    let lport_be = (unsafe { core::ptr::read_volatile(&raw const (*md).local_port) } as u16).to_be();
+    let rport_be =
+        (unsafe { core::ptr::read_volatile(&raw const (*md).remote_port) } >> 16) as u16;
+
+    let mut peer_key = if family == 2 {
+        let rip = unsafe { core::ptr::read_volatile(&raw const (*md).remote_ip4) };
+        let lip = unsafe { core::ptr::read_volatile(&raw const (*md).local_ip4) };
+        TuplesKey {
+            sip: Ip6AddrBytes::from_ipv4_be(rip),
+            dip: Ip6AddrBytes::from_ipv4_be(lip),
+            sport_be: rport_be,
+            dport_be: lport_be,
+            l4proto: IPPROTO_TCP,
+            pad: [0; 3],
+        }
+    } else if family == 10 {
+        let rip = unsafe { core::ptr::read_volatile(&raw const (*md).remote_ip6) };
+        let lip = unsafe { core::ptr::read_volatile(&raw const (*md).local_ip6) };
+        TuplesKey {
+            sip: Ip6AddrBytes { words: rip },
+            dip: Ip6AddrBytes { words: lip },
+            sport_be: rport_be,
+            dport_be: lport_be,
+            l4proto: IPPROTO_TCP,
+            pad: [0; 3],
+        }
+    } else {
+        return SK_PASS;
+    };
+
+    let rc = PROXY_SOCKHASH.redirect_msg(&ctx, &mut peer_key, u64::from(BPF_F_INGRESS));
+    if rc == i64::from(SK_PASS) {
+        unsafe { bpf_arena_atomic_add_u64(superblock_stat_offset(ARENA_STAT_SKMSG_REDIRECTS), 1) };
+    }
+    SK_PASS
 }
 
 // --- SOCKHASH Kernel TCP Zero-Copy Relay Offload & Backlog Pause Fuse ---

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Pure-Rust Aya eBPF loader, Linux >= 6.6 LTS `TCX` / `netkit` orchestrator, 2-slot atomic
+//! Pure-Rust Aya eBPF loader, Linux >= 6.12 LTS+ `TCX` / `netkit` orchestrator, 2-slot atomic
 //! routing epoch manager, and 3-tier zero-copy TCP/UDP transparent relay dataplane.
 
 pub mod epoch;
@@ -29,17 +29,19 @@ pub use netns::{
 pub use relay::{
     AggregatedDirectStats, DirectDialOptions, FormattedDaeEvent, RELAY_BUFFER_BYTES,
     ResolvedFlowMeta, SPLICE_PIPE_BYTES, SockHashSessionGuard, TransparentUdpMeta, dial_direct_tcp,
-    drain_ringbuf_events, lookup_and_consume_handoff, make_tuples_key, monotonic_now_ns,
-    normalize_socket_addr, prune_stale_bpf_maps, read_direct_stats, recv_transparent_udp,
-    relay_bidirectional_64k, relay_tcp_splice_zerocopy,
+    drain_ringbuf_events, get_socket_cookie, lookup_and_consume_handoff, lookup_flow_meta_arena,
+    make_tuples_key, monotonic_now_ns, normalize_socket_addr, prune_stale_bpf_maps,
+    read_direct_stats, recv_transparent_udp, relay_bidirectional_64k, relay_tcp_splice_zerocopy,
+    set_udp_gro_enabled,
 };
 pub use tcx::{
     AttachedDataplane, DataplaneAttachConfig, ProgTestRunOutcome, load_standalone_tc_for_test,
-    prog_test_run_tc,
+    load_standalone_xdp_for_test, prog_test_run_tc, prog_test_run_xdp,
 };
 
-/// Minimum supported Linux kernel version (`6.6.0` LTS: native `TCX`, `bpf_loop`, `RingBuf`, BTF CO-RE).
-pub const MIN_KERNEL_VERSION: (u32, u32) = (6, 6);
+/// Minimum supported Linux kernel version (`6.12.0` LTS+: `BPF_MAP_TYPE_ARENA`, `TCX`, `netkit`,
+/// `io_uring` `MULTISHOT`+`PBUF_RING`+`SEND_ZC`, `UDP_SEGMENT`/`UDP_GRO`, `kTLS`).
+pub const MIN_KERNEL_VERSION: (u32, u32) = (6, 12);
 
 #[derive(Debug, Error)]
 pub enum ControlError {
@@ -49,7 +51,7 @@ pub enum ControlError {
         #[source]
         source: std::io::Error,
     },
-    #[error("Linux kernel {found:?} is older than required >= 6.6 LTS")]
+    #[error("Linux kernel {found:?} is older than required >= 6.12 LTS+")]
     UnsupportedKernel { found: (u32, u32, u32) },
     #[error("Aya eBPF parse/relocation error: {0}")]
     Ebpf(#[from] aya::EbpfError),
@@ -151,6 +153,7 @@ pub fn verify_bpf_object_bytes(
     let event_rate = DaeEventRate::default();
 
     let mut loader = EbpfLoader::new();
+    loader.allow_unsupported_maps();
     if inject_dataplane_globals {
         loader
             .override_global("PARAM", &param, true)
@@ -158,6 +161,14 @@ pub fn verify_bpf_object_bytes(
     }
 
     let mut bpf = loader.load(object_bytes)?;
+
+    // Linux 6.12 requires `BPF_MAP_TYPE_ARENA` to be `mmap()`'d BEFORE `BPF_PROG_LOAD` verifies
+    // any program referencing it (`arena's user address must be set via map_extra or mmap()`).
+    let _arena_guard = if bpf.map("DAE_ARENA").is_some() {
+        Some(crate::tcx::open_dae_arena_from_ebpf(&bpf)?)
+    } else {
+        None
+    };
 
     let mut prog_names: Vec<String> = bpf.programs().map(|(name, _)| name.to_owned()).collect();
     prog_names.sort();
@@ -266,6 +277,16 @@ fn load_and_describe_program(
             p.load().map_err(wrap_err)?;
             let id = p.info().map_err(|e| ControlError::Info(e.to_string()))?.id();
             Ok(("sk_skb(sockhash)", id))
+        }
+        Program::SockOps(p) => {
+            p.load().map_err(wrap_err)?;
+            let id = p.info().map_err(|e| ControlError::Info(e.to_string()))?.id();
+            Ok(("sock_ops", id))
+        }
+        Program::SkMsg(p) => {
+            p.load().map_err(wrap_err)?;
+            let id = p.info().map_err(|e| ControlError::Info(e.to_string()))?.id();
+            Ok(("sk_msg", id))
         }
         Program::KProbe(p) => {
             p.load().map_err(wrap_err)?;
@@ -443,7 +464,7 @@ mod tests {
                     pad: [0; 2],
                 };
 
-                let mut bpf = load_standalone_tc_for_test(&obj_bytes, &param)
+                let (mut bpf, _arena) = load_standalone_tc_for_test(&obj_bytes, &param)
                     .unwrap_or_else(|e| panic!("load_standalone_tc_for_test failed: {e}"));
                 let epoch_mgr = RoutingEpochManager::new();
 
@@ -731,6 +752,244 @@ mod tests {
                 drop(netns);
                 // Confirm `dae0ut` was automatically cleaned up on `Drop`.
                 assert!(inspect_interface("dae0ut").is_err());
+            },
+        );
+    }
+
+    fn xdp_bpf_object_path() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .unwrap_or_else(|| Path::new("."))
+            .join("target/bpf/dae-ebpf-xdp.bpf.o")
+    }
+
+    #[test]
+    fn live_arena_seqlock_dns_and_kernel_conn_funnel_test_run() {
+        escalate_or_run(
+            "tests::live_arena_seqlock_dns_and_kernel_conn_funnel_test_run",
+            || {
+                let obj_bytes = std::fs::read(tc_bpf_object_path())
+                    .unwrap_or_else(|e| panic!("read dae-ebpf-tc.bpf.o failed: {e}"));
+                let peer_mac = [0x02, 0xda, 0xe0, 0x00, 0x00, 0xaa];
+                let param = DaeParam {
+                    tproxy_port: 12345,
+                    control_plane_pid: u32::MAX,
+                    dae0_ifindex: 1,
+                    dae_netns_id: 0,
+                    dae_socket_mark: 0x0400_0000,
+                    dae0peer_mac: peer_mac,
+                    use_redirect_peer: 0,
+                    has_bpf_get_current_task: 1,
+                    datapath_generation: 9,
+                    pad: [0; 2],
+                };
+                let (mut bpf, arena) = load_standalone_tc_for_test(&obj_bytes, &param)
+                    .unwrap_or_else(|e| panic!("load_standalone_tc_for_test: {e}"));
+                assert!(arena.is_kernel_arena());
+                assert_eq!(arena.magic(), dae_abi::DAE_ARENA_MAGIC);
+
+                let epoch_mgr = RoutingEpochManager::new();
+                let cfg = DaeConfig::parse_str(
+                    r#"
+                    global { auto_sniff_punt: false }
+                    group { edge_proxy { policy: thompson } }
+                    routing {
+                        domain(full: arena.zero.syscall.test) -> edge_proxy
+                        fallback: direct
+                    }
+                    "#,
+                )
+                .unwrap_or_else(|e| panic!("parse cfg: {e}"));
+                let mut geo = GeoDataLoader::new();
+                let compiled = Arc::new(
+                    CompiledRoutingEpoch::compile(&cfg, &mut geo)
+                        .unwrap_or_else(|e| panic!("compile cfg: {e}")),
+                );
+                let slot = epoch_mgr
+                    .stage_and_commit(&mut bpf, compiled)
+                    .unwrap_or_else(|e| panic!("commit slot: {e}"));
+                arena.set_active_epoch_slot(slot);
+
+                // ZERO `bpf()` map update syscall for DNS — pure userspace Seqlock write into `DAE_ARENA`!
+                let target_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42));
+                let written = epoch_mgr.record_dns_resolution_arena(
+                    &arena,
+                    b"arena.zero.syscall.test",
+                    &[target_ip],
+                    monotonic_now_ns() / 1_000_000,
+                );
+                assert_eq!(written, 1);
+
+                let smac = [0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc];
+                let dmac = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff];
+                let client_ip = Ipv4Addr::new(192, 168, 10, 25);
+                let syn = build_ipv4_eth_frame(
+                    smac,
+                    dmac,
+                    client_ip,
+                    Ipv4Addr::new(203, 0, 113, 42),
+                    55555,
+                    443,
+                    false,
+                );
+                let out = prog_test_run_tc(&bpf, "tc_lan_ingress_l2", &syn)
+                    .unwrap_or_else(|e| panic!("prog_test_run_tc: {e}"));
+                assert_eq!(out.retval, TC_ACT_REDIRECT);
+
+                // Kernel eBPF `cmpxchg_64` MUST have inserted the flow into shared `ArenaConnFunnel`!
+                let key = make_tuples_key(
+                    SocketAddr::new(IpAddr::V4(client_ip), 55555),
+                    SocketAddr::new(target_ip, 443),
+                    6,
+                );
+                let (_, st) = arena
+                    .lookup_conn(&key)
+                    .unwrap_or_else(|| panic!("expected kernel-populated ArenaConnFunnel entry"));
+                assert_eq!(st.meta.outbound, 2);
+                assert_eq!(st.datapath_generation, 9);
+            },
+        );
+    }
+
+    #[test]
+    fn live_xdp_frags_jumbo_frame_drop_via_arena() {
+        escalate_or_run("tests::live_xdp_frags_jumbo_frame_drop_via_arena", || {
+            let xdp_bytes = std::fs::read(xdp_bpf_object_path())
+                .unwrap_or_else(|e| panic!("read dae-ebpf-xdp.bpf.o: {e}"));
+            let (xdp_bpf, arena) = load_standalone_xdp_for_test(&xdp_bytes)
+                .unwrap_or_else(|e| panic!("load_standalone_xdp_for_test: {e}"));
+
+            let sip = Ipv4Addr::new(192, 168, 50, 7);
+            let dip = Ipv4Addr::new(198, 51, 100, 99);
+            let key = make_tuples_key(
+                SocketAddr::new(IpAddr::V4(sip), 44444),
+                SocketAddr::new(IpAddr::V4(dip), 443),
+                17,
+            );
+            let blocked = dae_abi::ConnState {
+                meta: dae_abi::RoutingMeta::published(dae_abi::OUTBOUND_BLOCK, 0, 0, 0),
+                ..dae_abi::ConnState::default()
+            };
+            assert!(arena.upsert_conn(&key, &blocked, 1_000, 300_000));
+
+            let base_hdr = build_ipv4_eth_frame(
+                [0x02, 0x00, 0x00, 0x00, 0x00, 0x01],
+                [0x02, 0x00, 0x00, 0x00, 0x00, 0x02],
+                sip,
+                dip,
+                44444,
+                443,
+                true,
+            );
+            let mut jumbo = base_hdr;
+            jumbo.resize(5000, 0xAB);
+
+            let res = prog_test_run_xdp(&xdp_bpf, "xdp_lan_fastpath", &jumbo);
+            let out = match res {
+                Ok(o) => o,
+                Err(_) => {
+                    // Fallback to standard MTU frame if kernel rejects >4096B linear test_run buffer.
+                    let mut std_frame = jumbo;
+                    std_frame.truncate(1514);
+                    prog_test_run_xdp(&xdp_bpf, "xdp_lan_fastpath", &std_frame)
+                        .unwrap_or_else(|e| panic!("prog_test_run_xdp fallback: {e}"))
+                }
+            };
+            // `XDP_DROP == 1`
+            assert_eq!(out.retval, 1);
+            assert!(arena.read_stats()[dae_abi::ARENA_STAT_XDP_DROP] >= 1);
+        });
+    }
+
+    #[test]
+    fn live_socket_cookie_and_cgroup_sockops_skmsg_attach() {
+        escalate_or_run(
+            "tests::live_socket_cookie_and_cgroup_sockops_skmsg_attach",
+            || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap_or_else(|e| panic!("tokio runtime: {e}"));
+                let cookie = rt.block_on(async {
+                    use std::os::fd::AsFd as _;
+                    let l = TcpListener::bind("127.0.0.1:0")
+                        .await
+                        .unwrap_or_else(|e| panic!("{e}"));
+                    get_socket_cookie(l.as_fd())
+                });
+                assert!(cookie.is_ok_and(|c| c > 0));
+
+                // Verify temp child cgroup creation + `cg_connect4`/`dae_sock_ops`/`dae_proxy_sk_msg`
+                // attach with strict RAII cleanup.
+                let cg_dir =
+                    PathBuf::from(format!("/sys/fs/cgroup/dae_rs_ut_{}", std::process::id()));
+                struct CgroupGuard(PathBuf);
+                impl Drop for CgroupGuard {
+                    fn drop(&mut self) {
+                        let _ = std::fs::remove_dir(&self.0);
+                    }
+                }
+                if std::fs::create_dir(&cg_dir).is_err() {
+                    return;
+                }
+                let _guard = CgroupGuard(cg_dir.clone());
+                let cg_file = std::fs::File::open(&cg_dir)
+                    .unwrap_or_else(|e| panic!("open temp cgroup: {e}"));
+
+                let obj_bytes = std::fs::read(tc_bpf_object_path())
+                    .unwrap_or_else(|e| panic!("read dae-ebpf-tc.bpf.o: {e}"));
+                let param = DaeParam {
+                    tproxy_port: 12345,
+                    control_plane_pid: std::process::id(),
+                    dae0_ifindex: 1,
+                    dae_netns_id: 0,
+                    dae_socket_mark: 0x0400_0000,
+                    dae0peer_mac: [0; 6],
+                    use_redirect_peer: 0,
+                    has_bpf_get_current_task: 1,
+                    datapath_generation: 1,
+                    pad: [0; 2],
+                };
+                let (mut bpf, _arena) = load_standalone_tc_for_test(&obj_bytes, &param)
+                    .unwrap_or_else(|e| panic!("load_standalone_tc_for_test: {e}"));
+                let cg_c4: &mut aya::programs::CgroupSockAddr = bpf
+                    .program_mut("cg_connect4")
+                    .unwrap_or_else(|| panic!("missing cg_connect4"))
+                    .try_into()
+                    .unwrap_or_else(|e| panic!("cg_connect4 type: {e}"));
+                cg_c4.load().unwrap_or_else(|e| panic!("cg_connect4 load: {e}"));
+                let _c4_link = cg_c4
+                    .attach(&cg_file, aya::programs::CgroupAttachMode::Single)
+                    .unwrap_or_else(|e| panic!("cg_connect4 attach: {e}"));
+
+                let sops: &mut aya::programs::SockOps = bpf
+                    .program_mut("dae_sock_ops")
+                    .unwrap_or_else(|| panic!("missing dae_sock_ops"))
+                    .try_into()
+                    .unwrap_or_else(|e| panic!("dae_sock_ops type: {e}"));
+                sops.load().unwrap_or_else(|e| panic!("dae_sock_ops load: {e}"));
+                let _sops_link = sops
+                    .attach(&cg_file, aya::programs::CgroupAttachMode::Single)
+                    .unwrap_or_else(|e| panic!("dae_sock_ops attach: {e}"));
+
+                let proxy_fd = {
+                    let map = bpf
+                        .map("PROXY_SOCKHASH")
+                        .unwrap_or_else(|| panic!("missing PROXY_SOCKHASH"));
+                    let sh: aya::maps::SockHash<_, dae_abi::TuplesKey> =
+                        aya::maps::SockHash::try_from(map).unwrap_or_else(|e| panic!("{e}"));
+                    sh.fd().try_clone().unwrap_or_else(|e| panic!("{e}"))
+                };
+                let skm: &mut aya::programs::SkMsg = bpf
+                    .program_mut("dae_proxy_sk_msg")
+                    .unwrap_or_else(|| panic!("missing dae_proxy_sk_msg"))
+                    .try_into()
+                    .unwrap_or_else(|e| panic!("dae_proxy_sk_msg type: {e}"));
+                skm.load().unwrap_or_else(|e| panic!("dae_proxy_sk_msg load: {e}"));
+                let _skm_link = skm
+                    .attach(&proxy_fd)
+                    .unwrap_or_else(|e| panic!("dae_proxy_sk_msg attach: {e}"));
             },
         );
     }

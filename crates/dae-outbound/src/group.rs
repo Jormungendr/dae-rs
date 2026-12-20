@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use dae_syntax::{Function, GlobalConfig, GroupConfig, GroupFilterRule, GroupPolicy};
@@ -14,8 +14,15 @@ use serde::Serialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::OutboundError;
+use crate::bandit::{DiscountedThompsonArm, Exp3IxState, SplitMix64};
 use crate::subscription::CatalogNode;
-use crate::types::{DialTarget, OutboundDialer};
+use crate::types::{BoxedStream, DialTarget, OutboundDialer, UdpRelaySession};
+
+fn monotonic_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    let base = START.get_or_init(Instant::now);
+    base.elapsed().as_millis() as u64
+}
 
 /// Callback fired when a group's liveness transitions for `(outbound_group_id, is_udp, is_ipv6, is_alive)`.
 pub type GroupLivenessHook = Arc<dyn Fn(u8, bool, bool, bool) + Send + Sync>;
@@ -113,21 +120,78 @@ pub struct GroupMember {
     pub add_latency_ms: i64,
     pub dialer: Arc<dyn OutboundDialer>,
     stats: Mutex<[DimLatencyStats; 4]>,
+    thompson: Mutex<[DiscountedThompsonArm; 4]>,
 }
 
 impl GroupMember {
     pub fn record_probe(&self, dim: ProbeDim, rtt: Option<Duration>) {
-        let Ok(mut guard) = self.stats.lock() else {
-            return;
-        };
-        let slot = &mut guard[dim.index()];
-        match rtt {
-            Some(d) => slot.record_success(d.as_secs_f64() * 1000.0),
-            None => slot.record_failure(),
+        let now_ms = monotonic_ms();
+        let rtt_ms = rtt.map(|d| d.as_secs_f64() * 1000.0);
+        if let Ok(mut guard) = self.stats.lock() {
+            let slot = &mut guard[dim.index()];
+            match rtt_ms {
+                Some(ms) => slot.record_success(ms),
+                None => slot.record_failure(),
+            }
+        }
+        if let Ok(mut tg) = self.thompson.lock() {
+            match rtt_ms {
+                Some(ms) => tg[dim.index()].observe_passive(now_ms, Some(ms), 0, 1, 0),
+                None => tg[dim.index()].observe_passive(now_ms, None, 0, 0, 1),
+            }
         }
     }
 
+    pub fn record_passive_observation(
+        &self,
+        dim: ProbeDim,
+        now_ms: u64,
+        rtt_ms: Option<f64>,
+        retrans_delta: u64,
+        ok_delta: u64,
+        err_delta: u64,
+    ) {
+        if let Ok(mut tg) = self.thompson.lock() {
+            tg[dim.index()].observe_passive(now_ms, rtt_ms, retrans_delta, ok_delta, err_delta);
+        }
+        if let Ok(mut sg) = self.stats.lock() {
+            let slot = &mut sg[dim.index()];
+            if let Some(ms) = rtt_ms
+                && ms.is_finite()
+                && ms >= 0.0
+            {
+                slot.record_success(ms);
+            } else if err_delta > 0 && ok_delta == 0 {
+                slot.record_failure();
+            }
+        }
+    }
+
+    pub fn sample_thompson_cost_ms(&self, dim: ProbeDim, now_ms: u64, rng: &mut SplitMix64) -> f64 {
+        self.thompson
+            .lock()
+            .map(|mut tg| tg[dim.index()].sample_cost_ms(now_ms, self.add_latency_ms, rng))
+            .unwrap_or(1000.0)
+    }
+
+    pub fn thompson_mean_ms(&self, dim: ProbeDim) -> f64 {
+        self.thompson
+            .lock()
+            .map(|tg| (tg[dim.index()].posterior_mean_ms() + self.add_latency_ms as f64).max(0.5))
+            .unwrap_or(80.0)
+    }
+
+    pub fn has_any_observation(&self, dim: ProbeDim) -> bool {
+        self.thompson
+            .lock()
+            .map(|tg| tg[dim.index()].has_any_observation())
+            .unwrap_or(false)
+    }
+
     pub fn effective_score_ms(&self, dim: ProbeDim, policy: &GroupPolicy) -> Option<f64> {
+        if matches!(policy, GroupPolicy::Thompson | GroupPolicy::Exp3Ix) {
+            return Some(self.thompson_mean_ms(dim));
+        }
         let guard = self.stats.lock().ok()?;
         let s = &guard[dim.index()];
         if !s.alive {
@@ -143,10 +207,15 @@ impl GroupMember {
     }
 
     pub fn is_alive(&self, dim: ProbeDim) -> bool {
+        let th_alive = self
+            .thompson
+            .lock()
+            .map(|tg| !tg[dim.index()].has_any_observation() || tg[dim.index()].is_likely_alive())
+            .unwrap_or(true);
         self.stats
             .lock()
-            .map(|g| g[dim.index()].alive)
-            .unwrap_or(true)
+            .map(|g| g[dim.index()].alive && th_alive)
+            .unwrap_or(th_alive)
     }
 }
 
@@ -188,6 +257,8 @@ pub struct DialerGroup {
     selected_idx: AtomicUsize,
     pinned_per_dim: [AtomicUsize; 4],
     rr_counter: AtomicU64,
+    rng_seed: AtomicU64,
+    exp3: Mutex<[Exp3IxState; 4]>,
     liveness_hook: Option<GroupLivenessHook>,
 }
 
@@ -199,6 +270,7 @@ impl DialerGroup {
         catalog: &[CatalogNode],
         liveness_hook: Option<GroupLivenessHook>,
     ) -> Result<Arc<Self>, OutboundError> {
+        let now_ms = monotonic_ms();
         let mut members = Vec::new();
         if cfg.filters.is_empty() {
             for node in catalog {
@@ -208,6 +280,7 @@ impl DialerGroup {
                     add_latency_ms: 0,
                     dialer: Arc::clone(&node.dialer),
                     stats: Mutex::new([DimLatencyStats::default(); 4]),
+                    thompson: Mutex::new([DiscountedThompsonArm::new(now_ms); 4]),
                 }));
             }
         } else {
@@ -219,6 +292,7 @@ impl DialerGroup {
                         add_latency_ms: offset_ms,
                         dialer: Arc::clone(&node.dialer),
                         stats: Mutex::new([DimLatencyStats::default(); 4]),
+                        thompson: Mutex::new([DiscountedThompsonArm::new(now_ms); 4]),
                     }));
                 }
             }
@@ -265,6 +339,7 @@ impl DialerGroup {
             _ => 0,
         };
 
+        let member_count = members.len();
         Ok(Arc::new(Self {
             id,
             name: cfg.name.clone(),
@@ -283,6 +358,13 @@ impl DialerGroup {
                 AtomicUsize::new(init_idx),
             ],
             rr_counter: AtomicU64::new(1),
+            rng_seed: AtomicU64::new(0xdaea_2026_0000_0001u64 ^ u64::from(id)),
+            exp3: Mutex::new([
+                Exp3IxState::new(member_count),
+                Exp3IxState::new(member_count),
+                Exp3IxState::new(member_count),
+                Exp3IxState::new(member_count),
+            ]),
             liveness_hook,
         }))
     }
@@ -300,8 +382,49 @@ impl DialerGroup {
         Ok(())
     }
 
-    /// Selects the optimal healthy [`OutboundDialer`] for `dim` according to `self.policy` and `check_tolerance`.
-    pub fn select_dialer(&self, dim: ProbeDim) -> Result<Arc<dyn OutboundDialer>, OutboundError> {
+    fn next_rng(&self) -> SplitMix64 {
+        let seed = self
+            .rng_seed
+            .fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed);
+        SplitMix64::new(seed ^ monotonic_ms())
+    }
+
+    /// Feeds passive TCP/QUIC socket telemetry (or dial connect outcome) into both the
+    /// `DiscountedThompsonArm` posterior and the `Exp3IxState` importance-weighted loss table.
+    pub fn record_passive_feedback(
+        &self,
+        member_idx: usize,
+        dim: ProbeDim,
+        rtt_ms: Option<f64>,
+        retrans_delta: u64,
+        ok_delta: u64,
+        err_delta: u64,
+    ) {
+        let Some(member) = self.members.get(member_idx) else {
+            return;
+        };
+        let now_ms = monotonic_ms();
+        member.record_passive_observation(dim, now_ms, rtt_ms, retrans_delta, ok_delta, err_delta);
+        if let Ok(mut e3) = self.exp3.lock() {
+            let loss = Exp3IxState::loss_from_feedback(
+                rtt_ms,
+                member.add_latency_ms,
+                err_delta > 0 && ok_delta == 0,
+                retrans_delta,
+            );
+            e3[dim.index()].update(member_idx, loss);
+        }
+        if let Some(ref hook) = self.liveness_hook {
+            let any_alive = self.members.iter().any(|m| m.is_alive(dim));
+            hook(self.id, dim.is_udp, dim.is_ipv6, any_alive);
+        }
+    }
+
+    /// Selects `(member_index, dialer)` for `dim` according to `self.policy`.
+    pub fn select_member_with_index(
+        &self,
+        dim: ProbeDim,
+    ) -> Result<(usize, Arc<dyn OutboundDialer>), OutboundError> {
         if self.members.is_empty() {
             return Err(OutboundError::Group(format!(
                 "outbound group `{}` has 0 matched nodes",
@@ -310,6 +433,32 @@ impl DialerGroup {
         }
 
         let chosen_idx = match self.policy {
+            GroupPolicy::Thompson => {
+                let now_ms = monotonic_ms();
+                let mut rng = self.next_rng();
+                let mut best_idx = 0usize;
+                let mut best_cost = f64::INFINITY;
+                for (i, m) in self.members.iter().enumerate() {
+                    let cost = m.sample_thompson_cost_ms(dim, now_ms, &mut rng);
+                    if cost < best_cost {
+                        best_cost = cost;
+                        best_idx = i;
+                    }
+                }
+                self.selected_idx.store(best_idx, Ordering::Release);
+                best_idx
+            }
+            GroupPolicy::Exp3Ix => {
+                let mut rng = self.next_rng();
+                let idx = self
+                    .exp3
+                    .lock()
+                    .map(|mut g| g[dim.index()].sample_arm(&mut rng))
+                    .unwrap_or(0)
+                    .min(self.members.len() - 1);
+                self.selected_idx.store(idx, Ordering::Release);
+                idx
+            }
             GroupPolicy::Fixed(idx) => idx.min(self.members.len() - 1),
             GroupPolicy::Select => self
                 .selected_idx
@@ -359,7 +508,127 @@ impl DialerGroup {
             }
         };
 
-        Ok(Arc::clone(&self.members[chosen_idx].dialer))
+        Ok((chosen_idx, Arc::clone(&self.members[chosen_idx].dialer)))
+    }
+
+    /// Selects the optimal healthy [`OutboundDialer`] for `dim` according to `self.policy`.
+    pub fn select_dialer(&self, dim: ProbeDim) -> Result<Arc<dyn OutboundDialer>, OutboundError> {
+        self.select_member_with_index(dim).map(|(_, d)| d)
+    }
+
+    fn best_backup_index(&self, dim: ProbeDim, exclude: usize) -> Option<usize> {
+        let mut best: Option<(usize, f64)> = None;
+        for (i, m) in self.members.iter().enumerate() {
+            if i == exclude {
+                continue;
+            }
+            let score = m.thompson_mean_ms(dim)
+                + if m.is_alive(dim) { 0.0 } else { 10_000.0 };
+            if best.is_none_or(|(_, bs)| score < bs) {
+                best = Some((i, score));
+            }
+        }
+        best.map(|(i, _)| i)
+    }
+
+    /// Dials TCP with **Sub-RTT Exploration Fallback**: feeds connect RTT / failure straight into
+    /// passive bandit state and retries once on the best posterior-mean backup member if the first
+    /// (potentially exploratory) arm fails.
+    pub async fn dial_tcp_resilient(
+        &self,
+        dim: ProbeDim,
+        target: &DialTarget,
+    ) -> Result<(usize, BoxedStream), OutboundError> {
+        let (idx, dialer) = self.select_member_with_index(dim)?;
+        let timeout = if self.members.len() > 1 {
+            Duration::from_millis(2_500)
+        } else {
+            Duration::from_secs(10)
+        };
+        let t0 = Instant::now();
+        match tokio::time::timeout(timeout, dialer.dial_tcp(target)).await {
+            Ok(Ok(stream)) => {
+                let rtt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                self.record_passive_feedback(idx, dim, Some(rtt_ms), 0, 1, 0);
+                Ok((idx, stream))
+            }
+            Ok(Err(err)) => {
+                self.record_passive_feedback(idx, dim, None, 0, 0, 1);
+                if let Some(backup_idx) = self.best_backup_index(dim, idx) {
+                    let t1 = Instant::now();
+                    let backup = Arc::clone(&self.members[backup_idx].dialer);
+                    match backup.dial_tcp(target).await {
+                        Ok(stream) => {
+                            let rtt_ms = t1.elapsed().as_secs_f64() * 1000.0;
+                            self.record_passive_feedback(backup_idx, dim, Some(rtt_ms), 0, 1, 0);
+                            return Ok((backup_idx, stream));
+                        }
+                        Err(err2) => {
+                            self.record_passive_feedback(backup_idx, dim, None, 0, 0, 1);
+                            return Err(err2);
+                        }
+                    }
+                }
+                Err(err)
+            }
+            Err(_) => {
+                self.record_passive_feedback(idx, dim, None, 0, 0, 1);
+                if let Some(backup_idx) = self.best_backup_index(dim, idx) {
+                    let t1 = Instant::now();
+                    let backup = Arc::clone(&self.members[backup_idx].dialer);
+                    match backup.dial_tcp(target).await {
+                        Ok(stream) => {
+                            let rtt_ms = t1.elapsed().as_secs_f64() * 1000.0;
+                            self.record_passive_feedback(backup_idx, dim, Some(rtt_ms), 0, 1, 0);
+                            return Ok((backup_idx, stream));
+                        }
+                        Err(err2) => {
+                            self.record_passive_feedback(backup_idx, dim, None, 0, 0, 1);
+                            return Err(err2);
+                        }
+                    }
+                }
+                Err(OutboundError::Io(format!(
+                    "dial_tcp timed out on group `{}` member `{}`",
+                    self.name, self.members[idx].name
+                )))
+            }
+        }
+    }
+
+    /// Opens a Full-Cone UDP session with Sub-RTT Exploration Fallback.
+    pub async fn open_udp_resilient(
+        &self,
+        dim: ProbeDim,
+    ) -> Result<(usize, Arc<dyn UdpRelaySession>), OutboundError> {
+        let (idx, dialer) = self.select_member_with_index(dim)?;
+        let t0 = Instant::now();
+        match dialer.open_udp_session().await {
+            Ok(sess) => {
+                let rtt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                self.record_passive_feedback(idx, dim, Some(rtt_ms), 0, 1, 0);
+                Ok((idx, sess))
+            }
+            Err(err) => {
+                self.record_passive_feedback(idx, dim, None, 0, 0, 1);
+                if let Some(backup_idx) = self.best_backup_index(dim, idx) {
+                    let t1 = Instant::now();
+                    let backup = Arc::clone(&self.members[backup_idx].dialer);
+                    match backup.open_udp_session().await {
+                        Ok(sess) => {
+                            let rtt_ms = t1.elapsed().as_secs_f64() * 1000.0;
+                            self.record_passive_feedback(backup_idx, dim, Some(rtt_ms), 0, 1, 0);
+                            return Ok((backup_idx, sess));
+                        }
+                        Err(err2) => {
+                            self.record_passive_feedback(backup_idx, dim, None, 0, 0, 1);
+                            return Err(err2);
+                        }
+                    }
+                }
+                Err(err)
+            }
+        }
     }
 
     /// Executes one 4D health-probe sweep across all members in this group and updates BPF liveness state.
@@ -422,6 +691,8 @@ impl DialerGroup {
 
     pub fn summary(&self) -> GroupSummary {
         let policy_str = match self.policy {
+            GroupPolicy::Thompson => "thompson".to_owned(),
+            GroupPolicy::Exp3Ix => "exp3_ix".to_owned(),
             GroupPolicy::Random => "random".to_owned(),
             GroupPolicy::Fixed(i) => format!("fixed({i})"),
             GroupPolicy::Min => "min".to_owned(),
@@ -431,11 +702,30 @@ impl DialerGroup {
         };
         let mut members = Vec::with_capacity(self.members.len());
         for (idx, m) in self.members.iter().enumerate() {
-            let (t_alive, t_ewma, u_alive, u_ewma) = m
+            let (t_alive, t_ring, t_ewma, u_alive, u_ring, u_ewma) = m
                 .stats
                 .lock()
-                .map(|g| (g[0].alive, g[0].ewma_ms, g[2].alive, g[2].ewma_ms))
-                .unwrap_or((true, 0.0, true, 0.0));
+                .map(|g| {
+                    (
+                        g[0].alive,
+                        g[0].ring_count,
+                        g[0].ewma_ms,
+                        g[2].alive,
+                        g[2].ring_count,
+                        g[2].ewma_ms,
+                    )
+                })
+                .unwrap_or((true, 0, 0.0, true, 0, 0.0));
+            let tcp4_ewma_ms = if t_ring == 0 && matches!(self.policy, GroupPolicy::Thompson | GroupPolicy::Exp3Ix) {
+                m.thompson_mean_ms(ProbeDim { is_udp: false, is_ipv6: false })
+            } else {
+                t_ewma
+            };
+            let udp4_ewma_ms = if u_ring == 0 && matches!(self.policy, GroupPolicy::Thompson | GroupPolicy::Exp3Ix) {
+                m.thompson_mean_ms(ProbeDim { is_udp: true, is_ipv6: false })
+            } else {
+                u_ewma
+            };
             members.push(MemberSummary {
                 index: idx,
                 name: m.name.clone(),
@@ -443,9 +733,9 @@ impl DialerGroup {
                 protocol: format!("{:?}", m.dialer.protocol()),
                 add_latency_ms: m.add_latency_ms,
                 tcp4_alive: t_alive,
-                tcp4_ewma_ms: t_ewma,
+                tcp4_ewma_ms,
                 udp4_alive: u_alive,
-                udp4_ewma_ms: u_ewma,
+                udp4_ewma_ms,
             });
         }
         GroupSummary {
@@ -496,10 +786,29 @@ impl OutboundManager {
                 continue;
             }
             let g = Arc::clone(grp);
+            let passive_first = matches!(g.policy, GroupPolicy::Thompson | GroupPolicy::Exp3Ix);
             tokio::spawn(async move {
-                loop {
-                    g.run_probe_round().await;
-                    tokio::time::sleep(g.check_interval).await;
+                if passive_first {
+                    // Passive-first: skip periodic active probing unless all members are cold or dead.
+                    let tcp4 = ProbeDim {
+                        is_udp: false,
+                        is_ipv6: false,
+                    };
+                    if g.members.iter().all(|m| !m.has_any_observation(tcp4)) {
+                        g.run_probe_round().await;
+                    }
+                    let wake_interval = g.check_interval.max(Duration::from_secs(120));
+                    loop {
+                        tokio::time::sleep(wake_interval).await;
+                        if g.members.iter().all(|m| !m.is_alive(tcp4)) {
+                            g.run_probe_round().await;
+                        }
+                    }
+                } else {
+                    loop {
+                        g.run_probe_round().await;
+                        tokio::time::sleep(g.check_interval).await;
+                    }
                 }
             });
         }

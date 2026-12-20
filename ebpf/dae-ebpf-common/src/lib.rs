@@ -6,6 +6,9 @@
 #![cfg_attr(target_arch = "bpf", feature(asm_experimental_arch))]
 #![forbid(unsafe_op_in_unsafe_fn)]
 
+pub mod arena;
+pub use arena::*;
+
 use dae_abi::{
     CompactRule, IPVER_MASK_V4, IPVER_MASK_V6, Ip6AddrBytes, L4_MASK_TCP, L4_MASK_UDP,
     RULE_FLAG_FALLBACK, RULE_PRED_DADDR_SET, RULE_PRED_DOMAIN_SET, RULE_PRED_DPORT,

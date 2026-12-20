@@ -16,13 +16,14 @@ use aya::{
     maps::{Array, RingBuf},
 };
 use dae_abi::{OUTBOUND_BLOCK, OUTBOUND_CONTROL_PLANE_ROUTING, OUTBOUND_DIRECT};
+use dae_arena::DaeArena;
 use dae_control::{
     AttachedDataplane, DaeNetns, DataplaneAttachConfig, DirectDialOptions, InterfaceInfo,
     RoutingEpochManager, SockHashSessionGuard, check_host_kernel_baseline,
-    detect_default_wan_interfaces, dial_direct_tcp, drain_ringbuf_events, inspect_interface,
-    lookup_and_consume_handoff, make_tuples_key, monotonic_now_ns, normalize_socket_addr,
-    prune_stale_bpf_maps, recv_transparent_udp, relay_bidirectional_64k, relay_tcp_splice_zerocopy,
-    set_outbound_connectivity,
+    detect_default_wan_interfaces, dial_direct_tcp, drain_ringbuf_events, get_socket_cookie,
+    inspect_interface, lookup_and_consume_handoff, make_tuples_key, monotonic_now_ns,
+    normalize_socket_addr, prune_stale_bpf_maps, recv_transparent_udp, relay_bidirectional_64k,
+    relay_tcp_splice_zerocopy, set_outbound_connectivity,
 };
 use dae_dns::{
     BumpArena, DnsError, DnsResolutionHook, DnsRouter, DnsUpstreamTransportHook, QuicInitialSniffer, ResolvedDialHost,
@@ -141,6 +142,7 @@ pub(crate) async fn run_daemon(opts: RunDaemonOptions) -> Result<(), String> {
         .and_then(|m| RingBuf::try_from(m).ok());
 
     let bpf_shared = Arc::new(Mutex::new(attached.bpf));
+    let arena_shared = Arc::clone(&attached.arena);
     let _keep_xdp = attached.xdp_bpf;
 
     // 2. Stage initial compiled routing epoch into BPF Slot 0.
@@ -149,21 +151,21 @@ pub(crate) async fn run_daemon(opts: RunDaemonOptions) -> Result<(), String> {
         let mut bpf_guard = bpf_shared
             .lock()
             .map_err(|_| "BPF mutex poisoned".to_owned())?;
-        epoch_mgr
+        let initial_slot = epoch_mgr
             .stage_and_commit(&mut bpf_guard, Arc::new(initial_epoch))
             .map_err(|e| format!("initial routing epoch commit failed: {e}"))?;
+        arena_shared.set_active_epoch_slot(initial_slot);
     }
 
     // 3. Build `OutboundManager` (with BPF `OUTBOUND_CONNECTIVITY` liveness hook) & `DnsRouter`
-    //    (with synchronous BPF `DOMAIN_ROUTING` resolution hook).
+    //    (with zero-syscall `DAE_ARENA` Seqlock DNS publishing + `DOMAIN_ROUTING` fallback).
     let generation = build_runtime_generation(
         Arc::new(cfg),
         raw_cfg_text,
-        &opts.config_path,
-        &opts.geodata_dirs,
-        &opts.persist_dir,
+        &opts,
         Arc::clone(&epoch_mgr),
         Arc::clone(&bpf_shared),
+        Some(Arc::clone(&arena_shared)),
     )
     .await?;
 
@@ -182,6 +184,7 @@ pub(crate) async fn run_daemon(opts: RunDaemonOptions) -> Result<(), String> {
         epoch_mgr: Arc::clone(&epoch_mgr),
         generation: ArcSwap::from_pointee(generation),
         bpf: Some(Arc::clone(&bpf_shared)),
+        arena: Some(Arc::clone(&arena_shared)),
         recent_events: Mutex::new(VecDeque::with_capacity(256)),
         op_tx,
     });
@@ -222,6 +225,7 @@ pub(crate) async fn run_daemon(opts: RunDaemonOptions) -> Result<(), String> {
         Arc::clone(&sniff_failures),
     );
     spawn_bpf_janitor(Arc::clone(&bpf_shared));
+    spawn_passive_telemetry_harvester(Arc::clone(&arena_shared), Arc::clone(&state));
     if let Some(rb) = ringbuf_opt {
         spawn_ringbuf_consumer(rb, Arc::clone(&state));
     }
@@ -297,12 +301,14 @@ pub(crate) async fn run_daemon(opts: RunDaemonOptions) -> Result<(), String> {
 async fn build_runtime_generation(
     cfg: Arc<DaeConfig>,
     raw_config_text: String,
-    config_path: &Path,
-    geodata_dirs: &[PathBuf],
-    persist_dir: &Path,
+    opts: &RunDaemonOptions,
     epoch_mgr: Arc<RoutingEpochManager>,
     bpf_shared: Arc<Mutex<Ebpf>>,
+    arena_opt: Option<Arc<DaeArena>>,
 ) -> Result<ActiveRuntimeGeneration, String> {
+    let config_path = &opts.config_path;
+    let geodata_dirs = &opts.geodata_dirs;
+    let persist_dir = &opts.persist_dir;
     let catalog = load_all_nodes(
         &cfg.nodes,
         &cfg.subscriptions,
@@ -315,7 +321,19 @@ async fn build_runtime_generation(
     .map_err(|e| format!("failed to load outbound nodes/subscriptions: {e}"))?;
 
     let bpf_for_liveness = Arc::clone(&bpf_shared);
+    let arena_for_liveness = arena_opt.clone();
     let liveness_hook: GroupLivenessHook = Arc::new(move |gid, is_udp, is_ipv6, alive| {
+        if let Some(ref arena) = arena_for_liveness {
+            arena.set_outbound_liveness(
+                gid,
+                usize::from(is_udp) * 2 + usize::from(is_ipv6),
+                if alive {
+                    dae_control::OUTBOUND_CONN_ALIVE
+                } else {
+                    dae_control::OUTBOUND_CONN_DEAD
+                },
+            );
+        }
         if let Ok(mut g) = bpf_for_liveness.lock() {
             let _ = set_outbound_connectivity(&mut g, gid, is_udp, is_ipv6, alive);
         }
@@ -328,7 +346,17 @@ async fn build_runtime_generation(
 
     let bpf_for_dns = Arc::clone(&bpf_shared);
     let epoch_for_dns = Arc::clone(&epoch_mgr);
+    let arena_for_dns = arena_opt;
     let dns_hook: DnsResolutionHook = Arc::new(move |dom_bytes, ips| {
+        // Primary path: zero-syscall Seqlock write directly into shared `BPF_MAP_TYPE_ARENA`!
+        if let Some(ref arena) = arena_for_dns {
+            let _ = epoch_for_dns.record_dns_resolution_arena(
+                arena,
+                dom_bytes,
+                ips,
+                monotonic_now_ns() / 1_000_000,
+            );
+        }
         if let Ok(mut g) = bpf_for_dns.lock() {
             let _ = epoch_for_dns.record_dns_resolution(&mut g, dom_bytes, ips);
         }
@@ -450,11 +478,10 @@ async fn perform_atomic_hot_reload(
     let new_gen = build_runtime_generation(
         Arc::new(new_cfg),
         raw_text,
-        &opts.config_path,
-        &opts.geodata_dirs,
-        &opts.persist_dir,
+        opts,
         Arc::clone(&state.epoch_mgr),
         Arc::clone(bpf_mutex),
+        state.arena.clone(),
     )
     .await?;
 
@@ -468,6 +495,11 @@ async fn perform_atomic_hot_reload(
             .map_err(|e| e.to_string())?
     };
 
+    if let Some(ref arena) = state.arena {
+        arena.clear_domain_slot(new_slot as u8);
+        arena.set_active_epoch_slot(new_slot);
+        arena.set_suspended(false);
+    }
     state.generation.store(Arc::new(new_gen));
     state.suspended.store(false, Ordering::Release);
     sniff_failures.clear_quic_dcids();
@@ -475,6 +507,9 @@ async fn perform_atomic_hot_reload(
 }
 
 fn set_dataplane_suspended(state: &Arc<DaemonSharedState>, suspend: bool) {
+    if let Some(ref arena) = state.arena {
+        arena.set_suspended(suspend);
+    }
     let Some(ref bpf_mutex) = state.bpf else {
         return;
     };
@@ -718,17 +753,7 @@ async fn handle_tproxy_tcp_conn(
         return Ok(());
     }
 
-    // 5. User `DialerGroup` (`AnyTLS` / `Hysteria2` / `ProxyChain`) -> `64 KiB` (`2 * 32 KiB`) aligned relay.
-    let dialer: Arc<dyn OutboundDialer> = match cur_gen.outbound_mgr.groups_by_id.get(&outbound_id) {
-        Some(grp) => grp
-            .select_dialer(ProbeDim {
-                is_udp: false,
-                is_ipv6: orig_dst.is_ipv6(),
-            })
-            .map_err(|e| e.to_string())?,
-        None => Arc::new(DirectDialer::default()),
-    };
-
+    // 5. User `DialerGroup` (`AnyTLS` / `Hysteria2` / `ProxyChain`) with Sub-RTT Exploration Fallback.
     let dial_target = match resolved_host {
         ResolvedDialHost::Ip(ip) => DialTarget {
             host: TargetHost::Ip(ip),
@@ -736,8 +761,51 @@ async fn handle_tproxy_tcp_conn(
         },
         ResolvedDialHost::Domain(d) => DialTarget::from_domain(d, orig_dst.port()),
     };
+    let dim = ProbeDim {
+        is_udp: false,
+        is_ipv6: orig_dst.is_ipv6(),
+    };
 
-    let mut proxy_stream = dialer.dial_tcp(&dial_target).await.map_err(|e| e.to_string())?;
+    let (mut proxy_stream, chosen_member_idx) =
+        match cur_gen.outbound_mgr.groups_by_id.get(&outbound_id) {
+            Some(grp) => {
+                let (idx, stream) = grp
+                    .dial_tcp_resilient(dim, &dial_target)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                (stream, Some((grp.id, idx)))
+            }
+            None => (
+                Arc::new(DirectDialer::default())
+                    .dial_tcp(&dial_target)
+                    .await
+                    .map_err(|e| e.to_string())?,
+                None,
+            ),
+        };
+    if let Some(ref arena) = state.arena
+        && let Some((gid, midx)) = chosen_member_idx
+        && let Ok(cookie) = {
+            use std::os::fd::AsFd as _;
+            get_socket_cookie(client.as_fd())
+        }
+    {
+        let telem_slot = u16::from(gid) * 16 + ((midx & 15) as u16);
+        let entry = dae_abi::ArenaCookieEntry {
+            cookie,
+            orig_dip: dae_control::ip_to_abi(orig_dst.ip()),
+            orig_dport_be: orig_dst.port().to_be(),
+            family: if orig_dst.is_ipv4() { 2 } else { 10 },
+            l4proto: 6,
+            pid: 0,
+            pname: [0u8; 16],
+            meta: dae_abi::RoutingMeta::published(gid, mark, u8::from(must), dscp),
+            telemetry_slot_id: telem_slot,
+            flags: dae_abi::COOKIE_FLAG_SHORTCIRCUIT,
+            pad: [0; 4],
+        };
+        let _ = arena.upsert_cookie(&entry, monotonic_now_ns() / 1_000_000);
+    }
     if !prefix_buf.is_empty() {
         proxy_stream
             .write_all(&prefix_buf)
@@ -896,26 +964,31 @@ fn spawn_tproxy_udp_loop(
                 let session = match existing {
                     Some(s) => s,
                     None => {
-                        let dialer: Arc<dyn OutboundDialer> =
-                            if outbound_id == OUTBOUND_DIRECT
-                                || outbound_id == OUTBOUND_CONTROL_PLANE_ROUTING
-                            {
-                                Arc::new(DirectDialer::default())
-                            } else if let Some(grp) =
-                                cur_gen.outbound_mgr.groups_by_id.get(&outbound_id)
-                            {
-                                match grp.select_dialer(ProbeDim {
-                                    is_udp: true,
-                                    is_ipv6: orig_dst.is_ipv6(),
-                                }) {
-                                    Ok(d) => d,
-                                    Err(_) => return,
-                                }
-                            } else {
-                                Arc::new(DirectDialer::default())
+                        let sess = if outbound_id == OUTBOUND_DIRECT
+                            || outbound_id == OUTBOUND_CONTROL_PLANE_ROUTING
+                        {
+                            let Ok(s) = Arc::new(DirectDialer::default()).open_udp_session().await
+                            else {
+                                return;
                             };
-                        let Ok(sess) = dialer.open_udp_session().await else {
-                            return;
+                            s
+                        } else if let Some(grp) =
+                            cur_gen.outbound_mgr.groups_by_id.get(&outbound_id)
+                        {
+                            let dim = ProbeDim {
+                                is_udp: true,
+                                is_ipv6: orig_dst.is_ipv6(),
+                            };
+                            let Ok((_, s)) = grp.open_udp_resilient(dim).await else {
+                                return;
+                            };
+                            s
+                        } else {
+                            let Ok(s) = Arc::new(DirectDialer::default()).open_udp_session().await
+                            else {
+                                return;
+                            };
+                            s
                         };
                         {
                             let mut w = nat_clone.write().await;
@@ -982,6 +1055,37 @@ fn spawn_bpf_janitor(bpf: Arc<Mutex<Ebpf>>) {
                     300_000_000_000,   // 300s UDP idle TTL
                     7_200_000_000_000, // 2h TCP idle TTL
                 );
+            }
+        }
+    });
+}
+
+fn spawn_passive_telemetry_harvester(arena: Arc<DaeArena>, state: Arc<DaemonSharedState>) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_millis(500));
+        loop {
+            ticker.tick().await;
+            let cur = state.generation.load_full();
+            let tcp4 = ProbeDim {
+                is_udp: false,
+                is_ipv6: false,
+            };
+            for (&gid, grp) in &cur.outbound_mgr.groups_by_id {
+                let slots = grp.members.len().min(16);
+                for midx in 0..slots {
+                    let slot_id = u16::from(gid) * 16 + (midx as u16);
+                    if let Some(delta) = arena.drain_telemetry_delta(slot_id) {
+                        let rtt_ms = delta.avg_rtt_us.map(|us| (us as f64) * 0.001);
+                        grp.record_passive_feedback(
+                            midx,
+                            tcp4,
+                            rtt_ms,
+                            delta.retrans_delta,
+                            delta.conn_ok_delta,
+                            delta.conn_err_delta,
+                        );
+                    }
+                }
             }
         }
     });

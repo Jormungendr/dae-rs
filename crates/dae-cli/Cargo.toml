@@ -15,11 +15,13 @@ aya = { workspace = true }
 bytes = { workspace = true }
 clap = { workspace = true }
 dae-abi = { workspace = true }
+dae-arena = { workspace = true }
 dae-control = { workspace = true }
 dae-dns = { workspace = true }
 dae-matcher = { workspace = true }
 dae-outbound = { workspace = true }
 dae-syntax = { workspace = true }
+dae-uring = { workspace = true }
 mimalloc = { workspace = true }
 rustc-hash = { workspace = true }
 rustix = { workspace = true }

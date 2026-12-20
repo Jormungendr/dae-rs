@@ -740,3 +740,95 @@ pub fn prune_stale_bpf_maps(
 
     removed
 }
+
+/// Linux `SO_COOKIE` (`57`) socket option identifier.
+const SO_COOKIE_OPT: libc::c_int = 57;
+/// Linux `SOL_UDP` (`17`) & `UDP_GRO` (`104`) socket option identifiers.
+const SOL_UDP_OPT: libc::c_int = 17;
+const UDP_GRO_OPT: libc::c_int = 104;
+
+/// Queries the kernel's globally unique 64-bit `SO_COOKIE` for `fd`.
+#[expect(unsafe_code, reason = "getsockopt(SOL_SOCKET, SO_COOKIE) syscall")]
+pub fn get_socket_cookie(fd: std::os::fd::BorrowedFd<'_>) -> io::Result<u64> {
+    let mut cookie: u64 = 0;
+    let mut len: libc::socklen_t = core::mem::size_of::<u64>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            SO_COOKIE_OPT,
+            (&raw mut cookie).cast::<libc::c_void>(),
+            &raw mut len,
+        )
+    };
+    if rc == 0 {
+        Ok(cookie)
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Enables Linux kernel `UDP_GRO` (`104`) on a UDP socket so up to 64 segments coalesce per recv.
+#[expect(unsafe_code, reason = "setsockopt(SOL_UDP, UDP_GRO) syscall")]
+pub fn set_udp_gro_enabled(fd: std::os::fd::BorrowedFd<'_>, enabled: bool) -> io::Result<()> {
+    let val: libc::c_int = i32::from(enabled);
+    let rc = unsafe {
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            SOL_UDP_OPT,
+            UDP_GRO_OPT,
+            (&raw const val).cast::<libc::c_void>(),
+            core::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Zero-syscall lookup of flow metadata (`orig_dst`, `pid`, `pname`, `RoutingMeta`) directly
+/// from `BPF_MAP_TYPE_ARENA` (`ArenaCookieFunnel` first via `SO_COOKIE`, then `ArenaConnFunnel`).
+pub fn lookup_flow_meta_arena(
+    arena: &dae_arena::DaeArena,
+    sock_fd: Option<std::os::fd::BorrowedFd<'_>>,
+    key: &TuplesKey,
+) -> Option<(Option<SocketAddr>, ResolvedFlowMeta)> {
+    if let Some(fd) = sock_fd
+        && let Ok(cookie) = get_socket_cookie(fd)
+        && let Some(ce) = arena.lookup_cookie(cookie)
+    {
+        let orig_dst = if ce.orig_dport_be != 0 {
+            Some(SocketAddr::new(
+                abi_to_ip(ce.orig_dip),
+                u16::from_be(ce.orig_dport_be),
+            ))
+        } else {
+            None
+        };
+        return Some((
+            orig_dst,
+            ResolvedFlowMeta {
+                meta: ce.meta,
+                pid: ce.pid,
+                mac: [0; 6],
+                pname: decode_c_pname(&ce.pname),
+                routing_epoch_slot: 0,
+            },
+        ));
+    }
+    if let Some((_, st)) = arena.lookup_conn(key) {
+        return Some((
+            None,
+            ResolvedFlowMeta {
+                meta: st.meta,
+                pid: st.pid,
+                mac: st.mac,
+                pname: decode_c_pname(&st.pname),
+                routing_epoch_slot: st.routing_epoch_slot,
+            },
+        ));
+    }
+    None
+}

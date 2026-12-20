@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! SIMD-fused domain matcher, pure-Rust GeoSite/GeoIP `.dat` wire decoder, and Merged LPM Epoch compiler.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 pub mod compiler;
+pub mod deriv_dfa;
 pub mod domain;
 pub mod geodata;
 pub mod lpm;
+pub mod ptrhash_mphf;
+pub mod zor_fuse;
 
 pub use compiler::{
     CompiledRoutingEpoch, EpochCompileError, FlowQuery, RouteDecision, encode_pname,
@@ -246,5 +249,81 @@ mod tests {
         );
         assert_eq!(d_proxy.outbound_name, "hk_fast");
         assert_eq!(d_proxy.outbound_id, 2);
+    }
+
+    #[test]
+    fn hyperptr_zor_and_deriv_dfa_match_exact_across_20k_domains() {
+        use dae_abi::RuleBitmap;
+        use rustc_hash::FxHashMap;
+
+        let mut specs: Vec<(usize, DomainMatchKind, String)> = Vec::with_capacity(20_010);
+        let mut ref_full: FxHashMap<String, RuleBitmap> = FxHashMap::default();
+        let mut ref_suffix: FxHashMap<String, RuleBitmap> = FxHashMap::default();
+
+        for i in 0..20_000usize {
+            let rule = i % 64;
+            let dom = format!("svc-{i}.dept-{}.example{}.org", i % 17, i % 97);
+            if i % 3 == 0 {
+                ref_full.entry(dom.clone()).or_default().set(rule);
+                specs.push((rule, DomainMatchKind::Full, dom));
+            } else {
+                ref_full.entry(dom.clone()).or_default().set(rule);
+                ref_suffix.entry(dom.clone()).or_default().set(rule);
+                specs.push((rule, DomainMatchKind::Suffix, dom));
+            }
+        }
+        specs.push((70, DomainMatchKind::Keyword, "akamai".to_owned()));
+        specs.push((71, DomainMatchKind::Regex, r"^cdn-[0-9]+\.edge\.net$".to_owned()));
+
+        let matcher = FusedDomainMatcher::compile(
+            specs.iter().map(|(r, k, s)| (*r, *k, s.as_str())),
+        )
+        .unwrap_or_else(|e| panic!("HyperPtr compile failed: {e}"));
+
+        let snap = matcher.to_snapshot_bytes();
+        let restored = FusedDomainMatcher::from_snapshot_bytes(&snap)
+            .unwrap_or_else(|e| panic!("DAEDOM02 restore failed: {e}"));
+        assert!(
+            restored.compact_byte_size() < 2_000_000,
+            "expected compact footprint <2 MiB, got {}",
+            restored.compact_byte_size()
+        );
+
+        let mut sc = restored.alloc_scratch();
+        // Positive checks
+        for i in (0..20_000usize).step_by(7) {
+            let dom = format!("svc-{i}.dept-{}.example{}.org", i % 17, i % 97);
+            let bm = restored.match_domain(dom.as_bytes(), &mut sc);
+            assert!(bm.test(i % 64), "missed positive {dom}");
+            if i % 3 != 0 {
+                let sub = format!("a.b.{dom}");
+                assert!(restored.match_domain(sub.as_bytes(), &mut sc).test(i % 64));
+            }
+        }
+        // Negative checks (zero false positives!)
+        for i in 0..5_000usize {
+            let dom = format!("absent-{i}.nope-{}.invalid", i % 29);
+            let bm = restored.match_domain(dom.as_bytes(), &mut sc);
+            assert!(
+                bm.words.iter().all(|&w| w == 0),
+                "unexpected false positive on {dom}"
+            );
+        }
+        // Keyword & regex checks (handled by SymbolicDerivDfa!)
+        assert!(
+            restored
+                .match_domain(b"foo.my-akamai-host.io", &mut sc)
+                .test(70)
+        );
+        assert!(
+            restored
+                .match_domain(b"cdn-429.edge.net", &mut sc)
+                .test(71)
+        );
+        assert!(
+            !restored
+                .match_domain(b"cdn-abc.edge.net", &mut sc)
+                .test(71)
+        );
     }
 }

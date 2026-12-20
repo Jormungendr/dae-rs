@@ -124,9 +124,12 @@ pub struct NamedEntry {
     pub value: String,
 }
 
-/// Group node-selection policy.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Group node-selection policy (defaults to passive telemetry-driven `Thompson`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum GroupPolicy {
+    #[default]
+    Thompson,
+    Exp3Ix,
     Random,
     Fixed(usize),
     Min,
@@ -157,6 +160,8 @@ impl GroupPolicy {
 
     pub fn parse_str(raw: &str) -> Result<Self, SyntaxError> {
         match raw.trim() {
+            "thompson" => Ok(Self::Thompson),
+            "exp3_ix" => Ok(Self::Exp3Ix),
             "random" => Ok(Self::Random),
             "min" => Ok(Self::Min),
             "min_moving_avg" => Ok(Self::MinMovingAvg),
@@ -581,9 +586,7 @@ fn decode_groups(sec: &Section) -> Result<Vec<GroupConfig>, SyntaxError> {
             }
         }
 
-        let policy = policy.ok_or_else(|| {
-            SyntaxError::Validation(format!("group `{}` is missing required `policy`", gsec.name))
-        })?;
+        let policy = policy.unwrap_or_default();
 
         groups.push(GroupConfig {
             name: gsec.name.clone(),

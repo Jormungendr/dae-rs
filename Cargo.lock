@@ -320,26 +320,38 @@ dependencies = [
 
 [[package]]
 name = "dae-abi"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "aya",
  "bytemuck",
 ]
 
 [[package]]
+name = "dae-arena"
+version = "2.0.0"
+dependencies = [
+ "bytemuck",
+ "dae-abi",
+ "rustix",
+ "thiserror",
+]
+
+[[package]]
 name = "dae-cli"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "arc-swap",
  "aya",
  "bytes",
  "clap",
  "dae-abi",
+ "dae-arena",
  "dae-control",
  "dae-dns",
  "dae-matcher",
  "dae-outbound",
  "dae-syntax",
+ "dae-uring",
  "mimalloc",
  "rustc-hash",
  "rustix",
@@ -351,12 +363,13 @@ dependencies = [
 
 [[package]]
 name = "dae-control"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "arc-swap",
  "aya",
  "bytemuck",
  "dae-abi",
+ "dae-arena",
  "dae-matcher",
  "dae-syntax",
  "libc",
@@ -368,7 +381,7 @@ dependencies = [
 
 [[package]]
 name = "dae-dns"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "aws-lc-rs",
  "dae-abi",
@@ -386,7 +399,7 @@ dependencies = [
 
 [[package]]
 name = "dae-matcher"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "bytemuck",
  "crc32fast",
@@ -400,7 +413,7 @@ dependencies = [
 
 [[package]]
 name = "dae-outbound"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "aws-lc-rs",
  "blake2",
@@ -421,10 +434,24 @@ dependencies = [
 
 [[package]]
 name = "dae-syntax"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "thiserror",
  "winnow",
+]
+
+[[package]]
+name = "dae-uring"
+version = "2.0.0"
+dependencies = [
+ "aws-lc-rs",
+ "bytes",
+ "libc",
+ "quinn-proto",
+ "rustc-hash",
+ "rustix",
+ "rustls",
+ "thiserror",
 ]
 
 [[package]]
@@ -1435,7 +1462,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "clap",
  "serde",

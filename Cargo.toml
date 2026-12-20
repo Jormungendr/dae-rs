@@ -3,6 +3,8 @@ resolver = "3"
 members = [
     "crates/xtask",
     "crates/dae-abi",
+    "crates/dae-arena",
+    "crates/dae-uring",
     "crates/dae-syntax",
     "crates/dae-matcher",
     "crates/dae-outbound",
@@ -13,7 +15,7 @@ members = [
 exclude = ["ebpf"]
 
 [workspace.package]
-version = "0.1.0"
+version = "2.0.0"
 edition = "2024"
 rust-version = "1.98.0"
 license = "AGPL-3.0-only"
@@ -21,6 +23,8 @@ license = "AGPL-3.0-only"
 [workspace.dependencies]
 # Internal workspace crates
 dae-abi = { path = "crates/dae-abi" }
+dae-arena = { path = "crates/dae-arena" }
+dae-uring = { path = "crates/dae-uring" }
 dae-syntax = { path = "crates/dae-syntax" }
 dae-matcher = { path = "crates/dae-matcher" }
 dae-outbound = { path = "crates/dae-outbound" }
@@ -46,7 +50,7 @@ blake2 = { version = "0.10", default-features = false }
 # Kernel eBPF & Linux syscall foundation (100% pure Rust)
 aya = "0.16.0"
 libc = "0.2"
-rustix = { version = "1.1", features = ["event", "fs", "mount", "net", "pipe", "process", "system", "thread"] }
+rustix = { version = "1.1", features = ["event", "fs", "io_uring", "mm", "mount", "net", "pipe", "process", "system", "thread"] }
 
 # Core data structures, parsing & async runtime
 arc-swap = "1.8"
