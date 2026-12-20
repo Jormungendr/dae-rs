@@ -8,3 +8,6 @@ license.workspace = true
 aya-ebpf = { workspace = true }
 bytemuck = { workspace = true }
 dae-abi = { workspace = true }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(bpf_no_arena_atomics)'] }

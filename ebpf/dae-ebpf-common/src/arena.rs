@@ -75,15 +75,25 @@ pub unsafe fn bpf_arena_ptr<T>(rel_off: u32) -> *mut T {
 #[cfg(target_arch = "bpf")]
 #[inline(always)]
 pub unsafe fn bpf_arena_atomic_add_u64(rel_off: u32, delta: u64) {
-    let ptr = rel_off as usize;
-    unsafe {
-        core::arch::asm!(
-            "{ptr} = addr_space_cast({ptr}, 0, 1)",
-            "lock *(u64 *)({ptr} + 0) += {delta}",
-            ptr = inout(reg) ptr => _,
-            delta = in(reg) delta,
-            options(nostack),
-        );
+    #[cfg(not(bpf_no_arena_atomics))]
+    {
+        let ptr = rel_off as usize;
+        unsafe {
+            core::arch::asm!(
+                "{ptr} = addr_space_cast({ptr}, 0, 1)",
+                "lock *(u64 *)({ptr} + 0) += {delta}",
+                ptr = inout(reg) ptr => _,
+                delta = in(reg) delta,
+                options(nostack),
+            );
+        }
+    }
+    #[cfg(bpf_no_arena_atomics)]
+    {
+        // Kernels rejecting `BPF_ATOMIC` on `PTR_TO_ARENA` (e.g. arm64 Linux 6.12.103):
+        // callers only use this helper for approximate telemetry/stat counters.
+        let prev = unsafe { bpf_arena_load_u64(rel_off) };
+        unsafe { bpf_arena_store_u64(rel_off, prev.wrapping_add(delta)) };
     }
 }
 
@@ -122,7 +132,7 @@ pub unsafe fn bpf_arena_store_u64(rel_off: u32, val: u64) {
     unsafe { core::ptr::write_volatile(ptr, val) };
 }
 
-#[cfg(target_arch = "bpf")]
+#[cfg(all(target_arch = "bpf", not(bpf_no_arena_atomics)))]
 #[inline(always)]
 pub unsafe fn bpf_arena_cas_u64(rel_off: u32, expected: u64, desired: u64) -> u64 {
     let ptr = rel_off as usize;
@@ -464,6 +474,7 @@ pub unsafe fn bpf_arena_lookup_cookie_sc(sc: &mut ArenaFunnelScratch, cookie: u6
 
 #[cfg(target_arch = "bpf")]
 #[inline(always)]
+#[allow(unused_variables)]
 pub unsafe fn bpf_arena_upsert_cookie_sc(sc: &mut ArenaFunnelScratch, now_ms: u64) -> bool {
     let hash = hash_cookie_key(sc.cookie_entry.cookie);
     sc.tag = funnel_tag16(hash);
@@ -485,6 +496,7 @@ pub unsafe fn bpf_arena_upsert_cookie_sc(sc: &mut ArenaFunnelScratch, now_ms: u6
     if sc.found != 0 {
         return true;
     }
+    #[cfg(not(bpf_no_arena_atomics))]
     if sc.has_cand != 0 {
         let new_ctrl = FunnelBucketHeader::pack_ctrl(sc.tag, FUNNEL_STATE_ACTIVE, now_ms);
         let ctrl_off = bucket_ctrl_offset(COOKIE_FUNNEL_HEADERS_OFFSET, sc.cand_b, sc.cand_lane);
@@ -529,6 +541,7 @@ pub unsafe fn bpf_arena_lookup_conn_sc(sc: &mut ArenaFunnelScratch, key: &Tuples
 
 #[cfg(target_arch = "bpf")]
 #[inline(always)]
+#[allow(unused_variables)]
 pub unsafe fn bpf_arena_upsert_conn_sc(
     sc: &mut ArenaFunnelScratch,
     now_ms: u64,
@@ -555,6 +568,7 @@ pub unsafe fn bpf_arena_upsert_conn_sc(
     if sc.found != 0 {
         return true;
     }
+    #[cfg(not(bpf_no_arena_atomics))]
     if sc.has_cand != 0 {
         let entry_state = if sc.conn_state.tcp_state == 1 {
             FUNNEL_STATE_CLOSING
