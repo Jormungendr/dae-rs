@@ -14,7 +14,7 @@ use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -43,6 +43,126 @@ const HY2_TCP_REQ_FRAME_TYPE: u64 = 0x401;
 const HY2_AUTH_STATUS_OK: u16 = 233;
 const MAX_UDP_FRAG_PAYLOAD: usize = 1100;
 
+/// UDP port-hopping specification for Hysteria2 (`443,20000-50000`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PortHopConfig {
+    pub ranges: Vec<(u16, u16)>,
+    pub total_ports: u32,
+    pub interval: Duration,
+}
+
+impl PortHopConfig {
+    pub fn parse(spec: &str, interval: Duration) -> Result<Self, OutboundError> {
+        let mut ranges = Vec::new();
+        let mut total_ports = 0u32;
+        for raw_tok in spec.split(',') {
+            let tok = raw_tok.trim();
+            if tok.is_empty() {
+                continue;
+            }
+            let (lo, hi) = if let Some((a, b)) = tok.split_once('-') {
+                let lo = a.trim().parse::<u16>().map_err(|_| {
+                    OutboundError::Uri(format!("invalid port-hop start `{a}` in `{spec}`"))
+                })?;
+                let hi = b.trim().parse::<u16>().map_err(|_| {
+                    OutboundError::Uri(format!("invalid port-hop end `{b}` in `{spec}`"))
+                })?;
+                if lo == 0 || hi == 0 || lo > hi {
+                    return Err(OutboundError::Uri(format!(
+                        "invalid port-hop range `{tok}` in `{spec}`"
+                    )));
+                }
+                (lo, hi)
+            } else {
+                let port = tok.parse::<u16>().map_err(|_| {
+                    OutboundError::Uri(format!("invalid port-hop port `{tok}` in `{spec}`"))
+                })?;
+                if port == 0 {
+                    return Err(OutboundError::Uri(format!(
+                        "invalid port-hop port `0` in `{spec}`"
+                    )));
+                }
+                (port, port)
+            };
+            total_ports = total_ports.saturating_add(u32::from(hi) - u32::from(lo) + 1);
+            ranges.push((lo, hi));
+        }
+        if ranges.is_empty() || total_ports == 0 {
+            return Err(OutboundError::Uri(format!(
+                "empty port-hop specification `{spec}`"
+            )));
+        }
+        let interval = interval.max(Duration::from_secs(5));
+        Ok(Self {
+            ranges,
+            total_ports,
+            interval,
+        })
+    }
+
+    pub fn contains(&self, port: u16) -> bool {
+        self.ranges.iter().any(|&(lo, hi)| port >= lo && port <= hi)
+    }
+
+    pub fn pick_port(&self) -> u16 {
+        let mut rnd = [0u8; 4];
+        let _ = aws_lc_rs::rand::fill(&mut rnd);
+        let mut idx = u32::from_ne_bytes(rnd) % self.total_ports;
+        for &(lo, hi) in &self.ranges {
+            let span = u32::from(hi) - u32::from(lo) + 1;
+            if idx < span {
+                return lo + (idx as u16);
+            }
+            idx -= span;
+        }
+        self.ranges[0].0
+    }
+}
+
+fn extract_authority_port_spec(raw_uri: &str) -> Option<&str> {
+    let (_, rest) = raw_uri.trim().split_once("://")?;
+    let before_frag = rest.split_once('#').map_or(rest, |(a, _)| a);
+    let before_query = before_frag.split_once('?').map_or(before_frag, |(a, _)| a);
+    let authority = before_query.trim_end_matches('/');
+    let hostport = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    let port_spec = if let Some(after_b) = hostport.strip_prefix('[') {
+        let (_, rem) = after_b.split_once(']')?;
+        rem.strip_prefix(':')?
+    } else {
+        let (h, p) = hostport.rsplit_once(':')?;
+        if h.contains(':') {
+            return None;
+        }
+        p
+    };
+    if port_spec.contains(',') || port_spec.contains('-') {
+        Some(port_spec)
+    } else {
+        None
+    }
+}
+
+fn parse_hop_interval(raw: &str) -> Result<Duration, OutboundError> {
+    let s = raw.trim().to_ascii_lowercase();
+    let num_end = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    let num = s[..num_end]
+        .parse::<u64>()
+        .map_err(|_| OutboundError::Uri(format!("invalid hop interval `{raw}`")))?;
+    let unit = s[num_end..].trim();
+    let secs = match unit {
+        "" | "s" => num,
+        "m" => num.saturating_mul(60),
+        "h" => num.saturating_mul(3600),
+        "ms" => (num / 1000).max(5),
+        other => {
+            return Err(OutboundError::Uri(format!(
+                "unsupported hop interval unit `{other}` in `{raw}`"
+            )));
+        }
+    };
+    Ok(Duration::from_secs(secs.max(5)))
+}
+
 /// Configuration for a `Hysteria2` (`hy2://` / `hysteria2://`) outbound node.
 #[derive(Clone, Debug)]
 pub struct Hysteria2Config {
@@ -58,6 +178,7 @@ pub struct Hysteria2Config {
     /// Declared client download bandwidth in bytes/sec (`downmbps` / `maxRx`).
     pub down_bytes_per_sec: Option<u64>,
     pub cc_override: Option<QuicCcOverride>,
+    pub port_hop: Option<PortHopConfig>,
     pub extra_roots: Vec<CertificateDer<'static>>,
 }
 
@@ -111,6 +232,20 @@ impl Hysteria2Config {
         };
 
         let (up_bytes_per_sec, down_bytes_per_sec) = parse_hy2_bandwidth_pair(&parsed)?;
+        let hop_interval = match parsed.query_str(&["mportHopInt", "hop_interval", "hop-interval"]) {
+            Some(raw_int) => parse_hop_interval(raw_int)?,
+            None => Duration::from_secs(30),
+        };
+        let port_hop_spec = parsed
+            .query_str(&["mport", "ports"])
+            .or_else(|| extract_authority_port_spec(raw_uri));
+        let port_hop = match port_hop_spec {
+            Some(spec) => {
+                let cfg = PortHopConfig::parse(spec, hop_interval)?;
+                (cfg.total_ports > 1).then_some(cfg)
+            }
+            None => None,
+        };
 
         let tag = if !default_tag.is_empty() {
             default_tag.to_owned()
@@ -131,6 +266,7 @@ impl Hysteria2Config {
             up_bytes_per_sec,
             down_bytes_per_sec,
             cc_override,
+            port_hop,
             extra_roots: Vec::new(),
         })
     }
@@ -308,14 +444,79 @@ impl SalamanderGsoCodec {
 /// Custom `quinn::AsyncUdpSocket` transparently applying Hysteria2 Salamander XOR obfuscation
 /// with stride-aware Linux `UDP_SEGMENT` (GSO) & `UDP_GRO` batch offloading via `quinn::udp::UdpSocketState`.
 #[derive(Debug)]
+struct PortHopState {
+    canonical_dst: SocketAddr,
+    cfg: PortHopConfig,
+    start: Instant,
+    current_port: AtomicU16,
+    next_hop_ms: AtomicU64,
+}
+
+impl PortHopState {
+    fn new(canonical_dst: SocketAddr, cfg: PortHopConfig) -> Self {
+        let initial_port = cfg.pick_port();
+        let next_ms = cfg.interval.as_millis() as u64;
+        Self {
+            canonical_dst,
+            cfg,
+            start: Instant::now(),
+            current_port: AtomicU16::new(initial_port),
+            next_hop_ms: AtomicU64::new(next_ms),
+        }
+    }
+
+    fn rewrite_send_dst(&self, dst: SocketAddr) -> SocketAddr {
+        if dst.ip() != self.canonical_dst.ip() {
+            return dst;
+        }
+        let now_ms = self.start.elapsed().as_millis() as u64;
+        let next_ms = self.next_hop_ms.load(Ordering::Relaxed);
+        if now_ms >= next_ms {
+            let interval_ms = self.cfg.interval.as_millis() as u64;
+            if self
+                .next_hop_ms
+                .compare_exchange(
+                    next_ms,
+                    now_ms.saturating_add(interval_ms),
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+            {
+                let next_port = self.cfg.pick_port();
+                self.current_port.store(next_port, Ordering::Relaxed);
+            }
+        }
+        SocketAddr::new(dst.ip(), self.current_port.load(Ordering::Relaxed))
+    }
+
+    fn rewrite_recv_meta(&self, meta: &mut [quinn::udp::RecvMeta]) {
+        for m in meta {
+            if m.addr.ip() == self.canonical_dst.ip() && self.cfg.contains(m.addr.port()) {
+                m.addr = self.canonical_dst;
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
 pub struct SalamanderUdpSocket {
     sock: Arc<UdpSocket>,
     state: quinn::udp::UdpSocketState,
     psk: Option<Arc<[u8]>>,
+    port_hop: Option<PortHopState>,
 }
 
 impl SalamanderUdpSocket {
     pub fn wrap(std_sock: std::net::UdpSocket, psk: Option<&[u8]>) -> io::Result<Arc<Self>> {
+        Self::wrap_with_port_hop(std_sock, psk, None)
+    }
+
+    pub fn wrap_with_port_hop(
+        std_sock: std::net::UdpSocket,
+        psk: Option<&[u8]>,
+        port_hop: Option<(SocketAddr, PortHopConfig)>,
+    ) -> io::Result<Arc<Self>> {
         std_sock.set_nonblocking(true)?;
         let state = quinn::udp::UdpSocketState::new((&std_sock).into())?;
         let sock = UdpSocket::from_std(std_sock)?;
@@ -323,6 +524,7 @@ impl SalamanderUdpSocket {
             sock: Arc::new(sock),
             state,
             psk: psk.map(Arc::from),
+            port_hop: port_hop.map(|(dst, cfg)| PortHopState::new(dst, cfg)),
         }))
     }
 }
@@ -336,6 +538,10 @@ impl AsyncUdpSocket for SalamanderUdpSocket {
     }
 
     fn try_send(&self, transmit: &quinn::udp::Transmit<'_>) -> io::Result<()> {
+        let eff_dst = match self.port_hop {
+            Some(ref hop) => hop.rewrite_send_dst(transmit.destination),
+            None => transmit.destination,
+        };
         if let Some(ref psk) = self.psk {
             let mut wire_buf = Vec::with_capacity(
                 transmit.contents.len()
@@ -350,7 +556,7 @@ impl AsyncUdpSocket for SalamanderUdpSocket {
                 &mut wire_buf,
             );
             let out_tx = quinn::udp::Transmit {
-                destination: transmit.destination,
+                destination: eff_dst,
                 ecn: transmit.ecn,
                 contents: &wire_buf,
                 segment_size: out_stride,
@@ -368,7 +574,7 @@ impl AsyncUdpSocket for SalamanderUdpSocket {
                     let stride = out_stride.unwrap_or(wire_buf.len());
                     for chunk in wire_buf.chunks(stride) {
                         let single = quinn::udp::Transmit {
-                            destination: transmit.destination,
+                            destination: eff_dst,
                             ecn: transmit.ecn,
                             contents: chunk,
                             segment_size: None,
@@ -383,8 +589,15 @@ impl AsyncUdpSocket for SalamanderUdpSocket {
                 other => other,
             }
         } else {
+            let out_tx = quinn::udp::Transmit {
+                destination: eff_dst,
+                ecn: transmit.ecn,
+                contents: transmit.contents,
+                segment_size: transmit.segment_size,
+                src_ip: transmit.src_ip,
+            };
             self.sock.try_io(tokio::io::Interest::WRITABLE, || {
-                self.state.send((&*self.sock).into(), transmit)
+                self.state.send((&*self.sock).into(), &out_tx)
             })
         }
     }
@@ -424,6 +637,9 @@ impl AsyncUdpSocket for SalamanderUdpSocket {
                         {
                             meta[0].len = plain_len;
                             meta[0].stride = plain_stride;
+                            if let Some(ref hop) = self.port_hop {
+                                hop.rewrite_recv_meta(&mut meta[..1]);
+                            }
                             return Poll::Ready(Ok(1));
                         }
                         // Drop malformed <9B UDP noise packets per Hysteria2 Salamander spec.
@@ -436,7 +652,12 @@ impl AsyncUdpSocket for SalamanderUdpSocket {
                 match self.sock.try_io(tokio::io::Interest::READABLE, || {
                     self.state.recv((&*self.sock).into(), bufs, meta)
                 }) {
-                    Ok(n) => return Poll::Ready(Ok(n)),
+                    Ok(n) => {
+                        if let Some(ref hop) = self.port_hop {
+                            hop.rewrite_recv_meta(&mut meta[..n]);
+                        }
+                        return Poll::Ready(Ok(n));
+                    }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
                     Err(e) => return Poll::Ready(Err(e)),
                 }
@@ -579,9 +800,13 @@ impl Hysteria2Dialer {
         };
         let std_sock = std::net::UdpSocket::bind(bind_addr)
             .map_err(|e| OutboundError::Io(format!("hy2 bind UDP: {e}")))?;
-        let abstract_sock =
-            SalamanderUdpSocket::wrap(std_sock, self.cfg.salamander_psk.as_deref())
-                .map_err(|e| OutboundError::Io(format!("hy2 wrap Salamander socket: {e}")))?;
+        let hop_init = self.cfg.port_hop.clone().map(|cfg| (addr, cfg));
+        let abstract_sock = SalamanderUdpSocket::wrap_with_port_hop(
+            std_sock,
+            self.cfg.salamander_psk.as_deref(),
+            hop_init,
+        )
+        .map_err(|e| OutboundError::Io(format!("hy2 wrap Salamander socket: {e}")))?;
 
         let mut transport = TransportConfig::default();
         transport.datagram_receive_buffer_size(Some(2 * 1024 * 1024));
@@ -1606,4 +1831,46 @@ fn hpack_huffman_decode(src: &[u8]) -> Option<String> {
         return None;
     }
     String::from_utf8(out).ok()
+}
+
+#[cfg(test)]
+mod port_hop_tests {
+    use super::*;
+
+    #[test]
+    fn parses_mport_and_authority_port_hop_specs() {
+        let cfg1 = Hysteria2Config::parse_uri(
+            "dmit_j",
+            "hysteria2://secret@example.com:443,20000-50000/?insecure=0",
+        )
+        .expect("parse authority mport");
+        assert_eq!(cfg1.server_port, 443);
+        let hop1 = cfg1.port_hop.expect("expected port_hop");
+        assert_eq!(hop1.total_ports, 30_002);
+        assert_eq!(hop1.interval, Duration::from_secs(30));
+        assert!(hop1.contains(443));
+        assert!(hop1.contains(20_000));
+        assert!(hop1.contains(50_000));
+        assert!(!hop1.contains(19_999));
+        assert!(!hop1.contains(50_001));
+        for _ in 0..32 {
+            assert!(hop1.contains(hop1.pick_port()));
+        }
+
+        let cfg2 = Hysteria2Config::parse_uri(
+            "dmit_j",
+            "hysteria2://secret@example.com:443/?mport=443,20000-50000&hop_interval=20s&insecure=0",
+        )
+        .expect("parse query mport");
+        let hop2 = cfg2.port_hop.expect("expected query port_hop");
+        assert_eq!(hop2.total_ports, 30_002);
+        assert_eq!(hop2.interval, Duration::from_secs(20));
+
+        let cfg3 = Hysteria2Config::parse_uri(
+            "plain",
+            "hysteria2://secret@example.com:443/?insecure=0",
+        )
+        .expect("parse single port");
+        assert!(cfg3.port_hop.is_none());
+    }
 }
