@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 //! Node & Subscription loader (`file://`, `https://`, `https-file://` with `persist.d` disk cache,
 //! and pure-Rust standard / URL-safe Base64 subscription payload decoding).
 

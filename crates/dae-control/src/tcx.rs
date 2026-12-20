@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 //! Linux >= 6.6 LTS native `TCX` (`BPF_LINK_TYPE_TCX`), Cgroup v2, `SOCKHASH` `SkSkb`, optional
 //! LAN `XDP`, and live `BPF_PROG_TEST_RUN` packet harness.
 

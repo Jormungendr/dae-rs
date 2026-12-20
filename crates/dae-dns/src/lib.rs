@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 //! Byte-clean DNS wire engine, RFC 8767 optimistic cache, multi-protocol DNS router,
 //! `BumpArena` zero-alloc TLS/HTTP/QUIC sniffer, and kernel `DOMAIN_ROUTING` synchronizer.
 

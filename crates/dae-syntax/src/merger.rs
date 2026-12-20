@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 //! Multi-file `.dae` `include { ... }` DFS merger with containment, cycle, permission, and glob support.
 
 use std::collections::{BTreeMap, BTreeSet};

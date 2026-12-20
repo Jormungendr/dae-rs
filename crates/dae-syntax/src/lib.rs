@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 //! `.dae` configuration syntax frontend, multi-file `include` merger, typed config decoder, and rule optimizer.
 
 #![forbid(unsafe_code)]

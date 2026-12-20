@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 //! Complete `#![forbid(unsafe_code)]` `.dae` lexer and recursive-descent parser.
 //!
 //! Covers every construct in `dae_config.g4`:

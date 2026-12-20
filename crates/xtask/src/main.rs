@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 //! Build, supply-chain `-sys` whitelist audit, and kernel eBPF compilation orchestrator for `dae-rs`.
 
 #![forbid(unsafe_code)]

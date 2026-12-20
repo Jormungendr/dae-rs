@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 //! Reusable zero-unsafe contiguous `BumpArena` modeled on `zephrys`'s per-flow scratch arena.
 
 /// Default initial capacity (`16 KiB`), large enough for coalesced QUIC Initial datagrams and fragmented TLS ClientHellos.

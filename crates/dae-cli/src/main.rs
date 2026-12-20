@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 //! `dae-rs` command-line entrypoint wired with `mimalloc v3` global allocator.
 
 #![forbid(unsafe_code)]

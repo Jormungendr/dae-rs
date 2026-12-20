@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 //! End-to-end `dae-rs run` transparent proxy daemon orchestrating `daens` TPROXY listeners,
 //! `BumpArena` zero-alloc TLS/HTTP/QUIC sniffing, `DnsRouter` BPF `DOMAIN_ROUTING` sync,
 //! 3-tier TCP relay, Full-Cone UDP NAT, Native API, systemd `sd_notify`, and atomic 2-slot hot reload.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 //! Outbound Group filter evaluator, 4D (`TCP/UDP × IPv4/IPv6`) health & latency prober,
 //! 6-policy hysteresis selector (`random`, `fixed`, `select`, `min`, `min_moving_avg`, `min_avg10`),
 //! and `OutboundManager`.

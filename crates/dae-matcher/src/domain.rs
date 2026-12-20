@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 //! HyperPtr (`ZorFuseFilter16` + `PtrHashMphf` `CacheLineEF`) + `SymbolicDerivDfa` (`vpshufb`)
 //! domain matcher with `dredge`/`dredge-chimera` overflow fallback and `DAEDOM02` CRC32 snapshot.
 

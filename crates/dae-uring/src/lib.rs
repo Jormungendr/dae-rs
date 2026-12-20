@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 //! Pure-Rust Thread-per-Core `io_uring` engine (`PBUF_RING`, `MULTISHOT`, `SEND_ZC`, `kTLS`,
 //! Linux `6.15+` `ZCRX` prober, and sans-IO `quinn-proto` driver). Zero `liburing` C dependency.
 

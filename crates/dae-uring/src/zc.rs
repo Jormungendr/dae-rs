@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 //! Dual-phase `IORING_OP_SEND_ZC` buffer lease tracker avoiding small-packet pin overhead.
 
 #![forbid(unsafe_code)]

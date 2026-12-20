@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 //! Merged Multi-Rule LPM Trie Compiler for IPv4/IPv6 (`128`-bit unified) and MAC (`48`-bit).
 //!
 //! Replaces Go `dae`'s `2,056` per-rule LPM maps (`ARRAY_OF_MAPS`) with a single unified LPM trie

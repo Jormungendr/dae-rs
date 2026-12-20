@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 //! SIMD-fused domain matcher, pure-Rust GeoSite/GeoIP `.dat` wire decoder, and Merged LPM Epoch compiler.
 
 #![deny(unsafe_code)]

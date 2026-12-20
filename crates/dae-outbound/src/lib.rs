@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 //! Focused modern outbound stack: `Direct`, `Block`, `AnyTLS`, `Hysteria2`, and `ProxyChain`.
 //!
 //! Powered exclusively by `aws-lc-rs` (`rustls` + `quinn`) and pure-Rust `blake2` (Hysteria2 Salamander).

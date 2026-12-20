@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 //! Multi-protocol async DNS upstream transports (`udp`, `tcp`, `tcp+udp`, `tls`/DoT, `https`/DoH,
 //! `quic`/DoQ RFC 9250, and `h3`/DoH3 RFC 9114) powered exclusively by `tokio-rustls` + `quinn` + `aws-lc-rs`.
 

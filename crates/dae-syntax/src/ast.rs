@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 //! `.dae` concrete/abstract syntax tree types and domain atom helpers.
 
 use winnow::{

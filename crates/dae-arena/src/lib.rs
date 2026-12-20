@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 //! Userspace `BPF_MAP_TYPE_ARENA` 4 GiB-aligned `mmap` manager, Seqlock zero-syscall shared-memory
 //! accessors, Krapivin–Farach-Colton–Kuszmaul (2025) Funnel Hashing tables, and passive `tcp_sock`
 //! telemetry snapshots.

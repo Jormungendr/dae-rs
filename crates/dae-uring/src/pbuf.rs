@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 //! Pure-Rust `IORING_REGISTER_PBUF_RING` provided buffer ring backing `IORING_RECV_MULTISHOT`.
 
 use std::ffi::c_void;

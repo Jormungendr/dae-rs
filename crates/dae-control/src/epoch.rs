@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 //! Lock-free 2-slot atomic Routing Epoch Manager bridging `dae-matcher` and `dae-ebpf-tc`.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};

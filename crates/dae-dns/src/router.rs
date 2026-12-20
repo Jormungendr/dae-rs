@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 //! Two-phase (`request` -> upstream -> `response`) DNS Router with `FusedDomainMatcher`,
 //! `MergedIpLpmBuilder` response IP verification, RFC 8767 Optimistic Cache, `Singleflight`,
 //! local `dns.bind` UDP/TCP server, and synchronous BPF `DOMAIN_ROUTING` callback hook.

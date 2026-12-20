@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 //! `DirectDialer`, multi-hop `ProxyChainDialer` (`a -> b`), and URI node dialer factory.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 //! Multi-pattern tagged Brzozowski symbolic-derivative DFA with orthogonal Minterm alphabet
 //! compression and AVX2 `vpshufb` nibble classification + parallel monoid composition.
 

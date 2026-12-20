@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 //! Passive telemetry-driven Multi-Armed Bandit selectors for `dae-rs` v2.0:
 //! - [`DiscountedThompsonArm`]: Non-stationary Normal-Inverse-Gamma conjugate posterior on
 //!   log-latency `ln(max(rtt_ms, 0.5))` + Beta-Bernoulli reliability (`45s` half-life decay).

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 //! Pure-Rust zero-dependency V2Ray/Loyalsoldier `geosite.dat` & `geoip.dat` protobuf wire decoder.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};

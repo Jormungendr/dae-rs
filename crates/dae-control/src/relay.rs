@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 //! Transparent TPROXY TCP/UDP ingress, `Direct` `SO_MARK`/`MPTCP` dialer, 3-tier TCP relay
 //! (`SOCKHASH` kernel offload -> `splice(2)` 256KiB pipe -> `64 KiB` aligned userspace buffer),
 //! `IP_ORIGDSTADDR` / `IPV6_ORIGDSTADDR` UDP cmsg parser, and BPF map janitor.

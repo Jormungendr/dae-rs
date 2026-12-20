@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 //! Pure-Rust byte-clean DNS wire parser, TTL/ID rewriter, and response synthesizer (RFC 1035 + EDNS0).
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};

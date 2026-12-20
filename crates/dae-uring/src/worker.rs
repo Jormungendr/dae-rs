@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 //! Pure-Rust Thread-per-Core `io_uring` engine (`SINGLE_ISSUER | COOP_TASKRUN | DEFER_TASKRUN`,
 //! `PBUF_RING`, `IORING_RECV_MULTISHOT`, and `IORING_OP_SEND_ZC` with graceful fallback).
 

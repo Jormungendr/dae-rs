@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 //! Complete `Hysteria2` (`hysteria2://` / `hy2://`) QUIC outbound client & loopback server:
 //! - Zero-alloc `SalamanderUdpSocket` (`BLAKE2b-256(psk || 8B_salt) XOR payload`)
 //! - HTTP/3 `/auth` handshake (`status == 233`, `Hysteria-Auth`, `Hysteria-CC-RX`, `Hysteria-UDP`)

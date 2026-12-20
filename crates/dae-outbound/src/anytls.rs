@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 //! Complete `AnyTLS` (`anytls://`) multiplexed TLS 1.3 outbound client, configurable `PaddingScheme`
 //! engine (including live `cmdUpdatePaddingScheme` server push), `tls_fragment` ClientHello splitter,
 //! `UoT` (UDP-over-TLS Full-Cone session), session pool, and self-contained loopback `AnyTlsServer`.

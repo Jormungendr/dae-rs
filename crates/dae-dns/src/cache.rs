@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 //! Bounded DNS Cache with RFC 8767 Optimistic Stale-While-Revalidate and `Singleflight` coalescing.
 
 use std::collections::VecDeque;

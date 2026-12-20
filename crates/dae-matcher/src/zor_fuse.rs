@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 //! 3-wise segmented-window peelable hypergraph static filter (`Binary Fuse` / `ZOR` 16-bit style).
 //!
 //! Uses `~1.125 * N` 16-bit fingerprints (false-positive rate `~2^-16 = 0.0015%`) with strictly

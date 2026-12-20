@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 //! Pure-Rust Linux `kTLS` (`SOL_TLS`) key installer using `rustls::dangerous_into_kernel_connection()`.
 
 use std::io;

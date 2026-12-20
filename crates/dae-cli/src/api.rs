@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 //! Pure-Rust Native HTTP/1.1 Control-Plane API Server (`/api` & `/api/v1/*`) compatible with `dae`.
 
 use std::collections::{BTreeMap, VecDeque};

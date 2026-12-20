@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 //! End-to-end Epoch Routing Compiler lowering [`DaeConfig`] into kernel `CompactRule` + Merged LPM
 //! bitmaps + userspace `FusedDomainMatcher` and `evaluate_userspace` re-router.
 

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 //! Custom `quinn::congestion::Controller` implementations for `Hysteria2` (`cc_override`):
 //! - `Bbr` (BBRv1 via `quinn::congestion::BbrConfig`)
 //! - `Bbr3Controller` (BBRv3 4-phase state machine with `inflight_hi` / `inflight_lo` loss headroom)

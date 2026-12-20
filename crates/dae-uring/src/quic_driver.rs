@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 //! Sans-IO `quinn_proto::Endpoint` driver running natively inside a Thread-per-Core `UringWorker`
 //! with `UDP_GRO` batch receive, `UDP_SEGMENT` batch transmit, and local timer wheel scheduling.
 

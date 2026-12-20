@@ -13,7 +13,7 @@
   <img src="https://img.shields.io/badge/eBPF-%23!%5Bno__std%5D%20TCX%20%2B%20Arena-10b981?style=for-the-badge" alt="eBPF TCX + Arena">
   <img src="https://img.shields.io/badge/Crypto-aws--lc--rs-ff9900?style=for-the-badge&logo=amazonaws&logoColor=white" alt="aws-lc-rs">
   <img src="https://img.shields.io/badge/Allocator-mimalloc%20v3-6366f1?style=for-the-badge" alt="mimalloc v3">
-  <img src="https://img.shields.io/badge/License-AGPL--3.0%20%7C%20MIT%20OR%20GPL--2.0-8b5cf6?style=for-the-badge" alt="Dual License">
+  <img src="https://img.shields.io/badge/License-Apache--2.0%20%7C%20MIT%20OR%20GPL--2.0-8b5cf6?style=for-the-badge" alt="Dual License">
 </p>
 
 <p>
@@ -51,7 +51,7 @@ flowchart TB
         COOK["ArenaCookieFunnel (32,768 slots)\n& OutboundTelemetrySlot[4096]"]
     end
 
-    subgraph User["Userspace — Pure Rust (AGPL-3.0-only · mimalloc v3 · aws-lc-rs)"]
+    subgraph User["Userspace — Pure Rust (Apache-2.0 · mimalloc v3 · aws-lc-rs)"]
         MATCH["DAEDOM02 Domain Engine\n(ZorFuseFilter16 + PtrHash CacheLineEF\n+ SymbolicDerivDfa + dredge SIMD)"]
         DNS["Two-Phase DNS Router\n(BumpArena SWAR Sniffer +\nDnsUpstreamTransportHook Proxy DNS)"]
         URING["dae-uring Engine (rustix)\n(SINGLE_ISSUER · PBUF_RING · RECV_MULTISHOT\n· SEND_ZC · kTLS · 6.15+ ZCRX Probe · quinn-proto)"]
@@ -125,15 +125,15 @@ Measured on live **Linux `6.12.121` (`x86_64`, `release`, `mimalloc v3`)** with 
 | Crate | Layer / License | Responsibility |
 | --- | --- | --- |
 | `crates/dae-abi` | Shared ABI · `MIT OR GPL-2.0-only` | `#![no_std]` layouts: `CompactRule`, `RuleBitmap`, `TuplesKey`, `48 MiB` Arena superblock/Funnel ABI |
-| `crates/dae-arena` | Userspace · `AGPL-3.0-only` | 4 GiB-aligned `BPF_MAP_TYPE_ARENA` mmap manager, Seqlock DNS writer, Funnel hash & telemetry deltas |
-| `crates/dae-uring` | Userspace · `AGPL-3.0-only` | Pure-Rust `io_uring` (`PBUF_RING`, `MULTISHOT`, `SEND_ZC`, `kTLS`, `ZCRX` probe, sans-IO `quinn-proto`) |
-| `crates/dae-syntax` | Userspace · `AGPL-3.0-only` | `.dae` parser (`winnow`), `include` merger, strict protocol validator, `GroupPolicy::Thompson` default |
-| `crates/dae-matcher` | Userspace · `AGPL-3.0-only` | `DAEDOM02` (`ZorFuseFilter16` + `PtrHashMphf` + `SymbolicDerivDfa` + `dredge`), 128-bit Merged LPM, GeoData |
-| `crates/dae-dns` | Userspace · `AGPL-3.0-only` | Two-phase DNS router, `DnsUpstreamTransportHook`, optimistic cache, `BumpArena` SWAR TLS/HTTP/QUIC sniffer |
-| `crates/dae-outbound` | Userspace · `AGPL-3.0-only` | `AnyTLS`, `Hysteria2` (Salamander GSO/GRO, `BBRv1`/`BBRv3`/`Brutal`), `ProxyChain`, `thompson`/`exp3_ix` bandits |
-| `crates/dae-control` | Userspace · `AGPL-3.0-only` | Pure-Rust `aya` loader, `TCX`/`cgroup`/`sock_ops`/`sk_msg`/`XDP`, `daens`/`netkit` RTNETLINK, `splice` relay |
-| `crates/dae-cli` | Binary · `AGPL-3.0-only` | `dae-rs` CLI, daemon orchestrator, telemetry harvester, Native REST API (`/api/v1/*`), `kfree_skb` tracer |
-| `crates/xtask` | Tooling · `AGPL-3.0-only` | `check-deps` native whitelist audit, `#![no_std]` eBPF build, live verifier audit |
+| `crates/dae-arena` | Userspace · `Apache-2.0` | 4 GiB-aligned `BPF_MAP_TYPE_ARENA` mmap manager, Seqlock DNS writer, Funnel hash & telemetry deltas |
+| `crates/dae-uring` | Userspace · `Apache-2.0` | Pure-Rust `io_uring` (`PBUF_RING`, `MULTISHOT`, `SEND_ZC`, `kTLS`, `ZCRX` probe, sans-IO `quinn-proto`) |
+| `crates/dae-syntax` | Userspace · `Apache-2.0` | `.dae` parser (`winnow`), `include` merger, strict protocol validator, `GroupPolicy::Thompson` default |
+| `crates/dae-matcher` | Userspace · `Apache-2.0` | `DAEDOM02` (`ZorFuseFilter16` + `PtrHashMphf` + `SymbolicDerivDfa` + `dredge`), 128-bit Merged LPM, GeoData |
+| `crates/dae-dns` | Userspace · `Apache-2.0` | Two-phase DNS router, `DnsUpstreamTransportHook`, optimistic cache, `BumpArena` SWAR TLS/HTTP/QUIC sniffer |
+| `crates/dae-outbound` | Userspace · `Apache-2.0` | `AnyTLS`, `Hysteria2` (Salamander GSO/GRO, `BBRv1`/`BBRv3`/`Brutal`), `ProxyChain`, `thompson`/`exp3_ix` bandits |
+| `crates/dae-control` | Userspace · `Apache-2.0` | Pure-Rust `aya` loader, `TCX`/`cgroup`/`sock_ops`/`sk_msg`/`XDP`, `daens`/`netkit` RTNETLINK, `splice` relay |
+| `crates/dae-cli` | Binary · `Apache-2.0` | `dae-rs` CLI, daemon orchestrator, telemetry harvester, Native REST API (`/api/v1/*`), `kfree_skb` tracer |
+| `crates/xtask` | Tooling · `Apache-2.0` | `check-deps` native whitelist audit, `#![no_std]` eBPF build, live verifier audit |
 | `ebpf/dae-ebpf-{common,tc,xdp,trace}` | Kernel · `MIT OR GPL-2.0-only` | Shared `arena.rs` / packet parser, unified `TCX`/`cgroup`/`sock_ops`/`sk_msg`, `xdp.frags`, `kfree_skb` tracepoint |
 
 <a id="kernel-compat"></a>
@@ -252,7 +252,7 @@ routing {
 ### License
 
 Dual-licensed for strict kernel/userspace compliance:
-- **Userspace crates** (`crates/*` except `crates/dae-abi`): [`AGPL-3.0-only`](https://www.gnu.org/licenses/agpl-3.0.html)
+- **Userspace crates** (`crates/*` except `crates/dae-abi`): [`Apache-2.0`](https://www.apache.org/licenses/LICENSE-2.0)
 - **Kernel eBPF & ABI crates** (`crates/dae-abi`, `ebpf/*`): `MIT OR GPL-2.0-only`
 
 ---
@@ -304,15 +304,15 @@ Dual-licensed for strict kernel/userspace compliance:
 | Crate | 层级 / 协议 | 职责 |
 | --- | --- | --- |
 | `crates/dae-abi` | 共享 ABI · `MIT OR GPL-2.0-only` | `#![no_std]` 结构体：`CompactRule`、`RuleBitmap`、`TuplesKey`、`48 MiB` Arena Superblock / Funnel ABI |
-| `crates/dae-arena` | 用户态 · `AGPL-3.0-only` | 4 GiB 对齐 `BPF_MAP_TYPE_ARENA` 映射管理、Seqlock DNS 写入、Funnel 表操作与遥测增量回收 |
-| `crates/dae-uring` | 用户态 · `AGPL-3.0-only` | 纯 Rust `io_uring` 引擎（`PBUF_RING`、`MULTISHOT`、`SEND_ZC`、`kTLS`、`ZCRX` 探测、sans-IO `quinn-proto`） |
-| `crates/dae-syntax` | 用户态 · `AGPL-3.0-only` | `.dae` 语法前端（`winnow`）、多文件 `include` 合并、协议白名单校验、默认 `GroupPolicy::Thompson` |
-| `crates/dae-matcher` | 用户态 · `AGPL-3.0-only` | `DAEDOM02`（`ZorFuseFilter16` + `PtrHashMphf` + `SymbolicDerivDfa` + `dredge`）、128-bit 合并 LPM、GeoData |
-| `crates/dae-dns` | 用户态 · `AGPL-3.0-only` | 两阶段 DNS 路由、`DnsUpstreamTransportHook`、乐观缓存、`BumpArena` SWAR TLS/HTTP/QUIC 嗅探 |
-| `crates/dae-outbound` | 用户态 · `AGPL-3.0-only` | `AnyTLS`、`Hysteria2`（Salamander GSO/GRO、`BBRv1`/`BBRv3`/`Brutal`）、`ProxyChain`、`thompson`/`exp3_ix` |
-| `crates/dae-control` | 用户态 · `AGPL-3.0-only` | 纯 Rust `aya` 加载器、`TCX`/`cgroup`/`sock_ops`/`sk_msg`/`XDP`、`daens`/`netkit` RTNETLINK、`splice` 转发 |
-| `crates/dae-cli` | 二进制 · `AGPL-3.0-only` | `dae-rs` CLI、守护进程调度、被动遥测回收、原生 REST API（`/api/v1/*`）、`kfree_skb` 丢包追踪 |
-| `crates/xtask` | 工具链 · `AGPL-3.0-only` | `check-deps` 白名单审计、`#![no_std]` eBPF 构建、实机 Verifier 校验 |
+| `crates/dae-arena` | 用户态 · `Apache-2.0` | 4 GiB 对齐 `BPF_MAP_TYPE_ARENA` 映射管理、Seqlock DNS 写入、Funnel 表操作与遥测增量回收 |
+| `crates/dae-uring` | 用户态 · `Apache-2.0` | 纯 Rust `io_uring` 引擎（`PBUF_RING`、`MULTISHOT`、`SEND_ZC`、`kTLS`、`ZCRX` 探测、sans-IO `quinn-proto`） |
+| `crates/dae-syntax` | 用户态 · `Apache-2.0` | `.dae` 语法前端（`winnow`）、多文件 `include` 合并、协议白名单校验、默认 `GroupPolicy::Thompson` |
+| `crates/dae-matcher` | 用户态 · `Apache-2.0` | `DAEDOM02`（`ZorFuseFilter16` + `PtrHashMphf` + `SymbolicDerivDfa` + `dredge`）、128-bit 合并 LPM、GeoData |
+| `crates/dae-dns` | 用户态 · `Apache-2.0` | 两阶段 DNS 路由、`DnsUpstreamTransportHook`、乐观缓存、`BumpArena` SWAR TLS/HTTP/QUIC 嗅探 |
+| `crates/dae-outbound` | 用户态 · `Apache-2.0` | `AnyTLS`、`Hysteria2`（Salamander GSO/GRO、`BBRv1`/`BBRv3`/`Brutal`）、`ProxyChain`、`thompson`/`exp3_ix` |
+| `crates/dae-control` | 用户态 · `Apache-2.0` | 纯 Rust `aya` 加载器、`TCX`/`cgroup`/`sock_ops`/`sk_msg`/`XDP`、`daens`/`netkit` RTNETLINK、`splice` 转发 |
+| `crates/dae-cli` | 二进制 · `Apache-2.0` | `dae-rs` CLI、守护进程调度、被动遥测回收、原生 REST API（`/api/v1/*`）、`kfree_skb` 丢包追踪 |
+| `crates/xtask` | 工具链 · `Apache-2.0` | `check-deps` 白名单审计、`#![no_std]` eBPF 构建、实机 Verifier 校验 |
 | `ebpf/dae-ebpf-{common,tc,xdp,trace}` | 内核态 · `MIT OR GPL-2.0-only` | 共享 `arena.rs` / 报文解析、统一 `TCX`/`cgroup`/`sock_ops`/`sk_msg`、`xdp.frags`、`kfree_skb` tracepoint |
 
 ### 内核兼容性与 OpenWrt `arm64` 适配
@@ -384,5 +384,5 @@ cargo test --workspace --release
 
 ### 开源协议
 
-- **用户态 crates**（`crates/*`，`crates/dae-abi` 除外）：[`AGPL-3.0-only`](https://www.gnu.org/licenses/agpl-3.0.html)
+- **用户态 crates**（`crates/*`，`crates/dae-abi` 除外）：[`Apache-2.0`](https://www.apache.org/licenses/LICENSE-2.0)
 - **内核态 eBPF 与共享 ABI crates**（`crates/dae-abi`、`ebpf/*`）：`MIT OR GPL-2.0-only`

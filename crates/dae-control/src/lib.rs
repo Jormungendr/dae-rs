@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 //! Pure-Rust Aya eBPF loader, Linux >= 6.12 LTS+ `TCX` / `netkit` orchestrator, 2-slot atomic
 //! routing epoch manager, and 3-tier zero-copy TCP/UDP transparent relay dataplane.
 

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: Apache-2.0
 //! Allocation-free TLS 1.2/1.3 SNI, HTTP/1.x `Host:`, and QUIC v1/v2/Draft-29 Initial sniffer
 //! backed by [`BumpArena`] and `aws-lc-rs`, plus excluded-port bypass, negative failure backoff,
 //! and `dial_mode` (`ip` / `domain` / `domain+` / `domain++`) target resolution.
