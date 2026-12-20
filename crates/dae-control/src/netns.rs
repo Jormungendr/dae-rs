@@ -190,12 +190,13 @@ impl DaeNetns {
                 let (peer_ifindex, peer_mac, _) = inner_nl.get_link_by_name(&peer_name_owned)?;
 
                 inner_nl.set_link_up(lo_ifindex)?;
-                inner_nl.set_link_up(peer_ifindex)?;
+                inner_nl.set_link_up_noarp(peer_ifindex)?;
 
                 // `ip rule add fwmark 0x8000000/0x8000000 table 2023` + `ip route add local default dev lo table 2023`
                 for family in [libc::AF_INET as u8, libc::AF_INET6 as u8] {
                     inner_nl.add_fwmark_rule(family, TPROXY_MARK, TPROXY_MARK, DAE_TPROXY_ROUTE_TABLE)?;
                     inner_nl.add_local_default_route(family, lo_ifindex, DAE_TPROXY_ROUTE_TABLE)?;
+                    inner_nl.add_unicast_default_route(family, peer_ifindex, 254)?;
                 }
 
                 let _ = write_sysctl("/proc/sys/net/ipv4/conf/all/rp_filter", "0");
@@ -674,6 +675,15 @@ impl RtNetlink {
         self.request_ack(&msg.finish())
     }
 
+    fn set_link_up_noarp(&mut self, ifindex: u32) -> Result<(), ControlError> {
+        let seq = self.next_seq();
+        let mut msg = NlBuf::new(RTM_NEWLINK, NLM_F_REQUEST | NLM_F_ACK, seq);
+        // `IFF_NOARP = 0x80`
+        let flags = IFF_UP | 0x80;
+        msg.push_ifinfomsg(0, ifindex as i32, flags, flags);
+        self.request_ack(&msg.finish())
+    }
+
     fn move_link_to_netns(
         &mut self,
         ifindex: u32,
@@ -805,6 +815,38 @@ impl RtNetlink {
         ]);
         msg.push_attr_u32(RTA_TABLE, table);
         msg.push_attr_u32(RTA_OIF, lo_ifindex);
+        self.request_ack(&msg.finish())
+    }
+
+    fn add_unicast_default_route(
+        &mut self,
+        family: u8,
+        oif: u32,
+        table: u32,
+    ) -> Result<(), ControlError> {
+        let seq = self.next_seq();
+        let mut msg = NlBuf::new(
+            RTM_NEWROUTE,
+            NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE,
+            seq,
+        );
+        // `RT_SCOPE_LINK = 253`, `RTN_UNICAST = 1`
+        msg.buf.extend_from_slice(&[
+            family,
+            0,
+            0,
+            0,
+            0,
+            RTPROT_STATIC,
+            253,
+            1,
+            0,
+            0,
+            0,
+            0,
+        ]);
+        msg.push_attr_u32(RTA_TABLE, table);
+        msg.push_attr_u32(RTA_OIF, oif);
         self.request_ack(&msg.finish())
     }
 

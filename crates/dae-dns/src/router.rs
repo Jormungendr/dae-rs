@@ -19,7 +19,7 @@ use tokio::net::{TcpListener, UdpSocket};
 
 use crate::DnsError;
 use crate::cache::{DnsCacheConfig, DnsCacheHit, DnsCacheKey, DnsCacheSnapshotEntry, OptimisticDnsCache};
-use crate::transport::{DnsUpstreamClient, DnsUpstreamEndpoint};
+use crate::transport::{DnsUpstreamClient, DnsUpstreamEndpoint, DnsUpstreamTransportHook};
 use crate::wire::{
     DnsParsedMessage, QTYPE_A, QTYPE_AAAA, RCODE_NOERROR, RCODE_REFUSED, RCODE_SERVFAIL,
     parse_dns_message, parse_qtype_token, rewrite_response_wire, synthesize_dns_reply,
@@ -95,6 +95,15 @@ impl DnsRouter {
         geo: &mut GeoDataLoader,
         resolution_hook: Option<DnsResolutionHook>,
     ) -> Result<Arc<Self>, DnsError> {
+        Self::compile_with_transport_hook(cfg, geo, resolution_hook, None)
+    }
+
+    pub fn compile_with_transport_hook(
+        cfg: &DnsConfig,
+        geo: &mut GeoDataLoader,
+        resolution_hook: Option<DnsResolutionHook>,
+        transport_hook: Option<DnsUpstreamTransportHook>,
+    ) -> Result<Arc<Self>, DnsError> {
         let mut upstreams = BTreeMap::new();
         let mut first_tag: Option<String> = None;
         for (tag, raw_url) in &cfg.upstreams {
@@ -102,7 +111,7 @@ impl DnsRouter {
                 first_tag = Some(tag.clone());
             }
             let ep = DnsUpstreamEndpoint::parse(tag, raw_url)?;
-            let client = DnsUpstreamClient::new(ep)?;
+            let client = DnsUpstreamClient::new(ep)?.with_transport_hook(transport_hook.clone());
             upstreams.insert(tag.clone(), Arc::new(client));
         }
 

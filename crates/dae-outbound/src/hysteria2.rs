@@ -339,6 +339,7 @@ type Hy2UdpSessionMap = Arc<Mutex<FxHashMap<u32, mpsc::Sender<(Bytes, DialTarget
 struct AuthenticatedHy2Conn {
     endpoint: Endpoint,
     conn: Connection,
+    _ctrl_stream: Option<SendStream>,
     udp_supported: bool,
     udp_sessions: Hy2UdpSessionMap,
     next_udp_session_id: AtomicU32,
@@ -376,12 +377,18 @@ impl Hysteria2Dialer {
         if let Ok(ip) = self.cfg.server_host.parse::<IpAddr>() {
             return Ok(SocketAddr::new(ip, self.cfg.server_port));
         }
-        let mut addrs = lookup_host((self.cfg.server_host.as_str(), self.cfg.server_port))
+        let addrs: Vec<SocketAddr> = lookup_host((self.cfg.server_host.as_str(), self.cfg.server_port))
             .await
             .map_err(|e| {
                 OutboundError::Io(format!("resolve hy2 host `{}`: {e}", self.cfg.server_host))
-            })?;
-        addrs.next().ok_or_else(|| {
+            })?
+            .collect();
+        addrs
+            .iter()
+            .copied()
+            .find(|a| a.is_ipv4())
+            .or_else(|| addrs.first().copied())
+            .ok_or_else(|| {
             OutboundError::Io(format!(
                 "no addresses resolved for hy2 host `{}`",
                 self.cfg.server_host
@@ -400,9 +407,16 @@ impl Hysteria2Dialer {
         }
 
         let addr = self.resolve_server_addr().await?;
-        let established = self
+        let established = match self
             .establish_authenticated_conn(addr, self.cfg.cc_override, None)
-            .await?;
+            .await
+        {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("dae-rs: hy2[{}] connect {addr} failed: {e}", self.cfg.tag);
+                return Err(e);
+            }
+        };
 
         // If `cc_override` was unset and server reported a concrete `Hysteria-CC-RX` rate while
         // client declared `up_bytes_per_sec`, re-establish once with negotiated Brutal if needed,
@@ -465,9 +479,14 @@ impl Hysteria2Dialer {
             .map_err(|e| OutboundError::Io(format!("hy2 quic handshake({addr}): {e}")))?;
 
         // Open HTTP/3 control stream (`type 0x00` + empty `SETTINGS` frame `0x04, 0x00`).
-        if let Ok(mut ctrl) = conn.open_uni().await {
-            let _ = ctrl.write_all(&[0x00, 0x04, 0x00]).await;
-        }
+        // Must remain open for the lifetime of the QUIC connection (RFC 9114 §6.2.1).
+        let ctrl_stream = match conn.open_uni().await {
+            Ok(mut ctrl) => {
+                let _ = ctrl.write_all(&[0x00, 0x04, 0x00]).await;
+                Some(ctrl)
+            }
+            Err(_) => None,
+        };
 
         // Perform HTTP/3 `POST https://hysteria/auth` handshake expecting status `233`!
         let (status, resp_headers) = self.perform_h3_auth(&conn).await?;
@@ -506,6 +525,7 @@ impl Hysteria2Dialer {
         Ok(Arc::new(AuthenticatedHy2Conn {
             endpoint,
             conn,
+            _ctrl_stream: ctrl_stream,
             udp_supported,
             udp_sessions,
             next_udp_session_id: AtomicU32::new(1),
@@ -828,10 +848,10 @@ pub fn encode_hy2_udp_datagram(
     payload: &[u8],
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(16 + addr_str.len() + payload.len());
+    out.extend_from_slice(&session_id.to_be_bytes());
     out.extend_from_slice(&packet_id.to_be_bytes());
     out.push(frag_id);
     out.push(frag_count);
-    out.extend_from_slice(&session_id.to_be_bytes());
     push_quic_varint(&mut out, addr_str.len() as u64);
     out.extend_from_slice(addr_str.as_bytes());
     out.extend_from_slice(payload);
@@ -844,13 +864,13 @@ pub fn decode_hy2_udp_datagram(
     if dgram.len() < 9 {
         return None;
     }
-    let packet_id = u16::from_be_bytes([dgram[0], dgram[1]]);
-    let frag_id = dgram[2];
-    let frag_count = dgram[3];
+    let session_id = u32::from_be_bytes([dgram[0], dgram[1], dgram[2], dgram[3]]);
+    let packet_id = u16::from_be_bytes([dgram[4], dgram[5]]);
+    let frag_id = dgram[6];
+    let frag_count = dgram[7];
     if frag_count == 0 || frag_id >= frag_count {
         return None;
     }
-    let session_id = u32::from_be_bytes([dgram[4], dgram[5], dgram[6], dgram[7]]);
     let (addr_len, vlen) = read_quic_varint(&dgram[8..])?;
     let addr_start = 8 + vlen;
     let addr_end = addr_start.checked_add(addr_len as usize)?;

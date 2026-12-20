@@ -2,7 +2,9 @@
 //! Multi-protocol async DNS upstream transports (`udp`, `tcp`, `tcp+udp`, `tls`/DoT, `https`/DoH,
 //! `quic`/DoQ RFC 9250, and `h3`/DoH3 RFC 9114) powered exclusively by `tokio-rustls` + `quinn` + `aws-lc-rs`.
 
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -104,11 +106,24 @@ fn split_host_port_with_default(authority: &str, default_port: u16) -> Result<(S
 }
 
 /// Async client capable of exchanging DNS wire queries over all 7 `dae` upstream protocols.
+/// Optional hook letting the daemon route DNS upstream exchanges through outbound proxy groups
+/// (e.g. honoring `dip(8.8.8.8) && dport(53) -> must_proxy`). Return `None` to dial directly.
+pub type DnsUpstreamTransportHook = Arc<
+    dyn Fn(
+            SocketAddr,
+            Vec<u8>,
+            bool,
+        ) -> Pin<Box<dyn Future<Output = Option<Result<Vec<u8>, DnsError>>> + Send>>
+        + Send
+        + Sync,
+>;
+
 pub struct DnsUpstreamClient {
     pub endpoint: DnsUpstreamEndpoint,
     tls_connector: TlsConnector,
     quic_client_cfg: quinn::ClientConfig,
     cached_quic_conn: Mutex<Option<quinn::Connection>>,
+    transport_hook: Option<DnsUpstreamTransportHook>,
 }
 
 impl DnsUpstreamClient {
@@ -136,8 +151,16 @@ impl DnsUpstreamClient {
             tls_connector,
             quic_client_cfg,
             cached_quic_conn: Mutex::new(None),
+            transport_hook: None,
         })
     }
+
+    /// Attaches a routing hook for UDP/TCP DNS upstream exchanges.
+    pub fn with_transport_hook(mut self, hook: Option<DnsUpstreamTransportHook>) -> Self {
+        self.transport_hook = hook;
+        self
+    }
+
 
     /// Exchanges one DNS wire query against this upstream with bounded timeout.
     pub async fn exchange(&self, query_wire: &[u8]) -> Result<Vec<u8>, DnsError> {
@@ -154,13 +177,38 @@ impl DnsUpstreamClient {
     async fn exchange_inner(&self, query_wire: &[u8]) -> Result<Vec<u8>, DnsError> {
         let addr = self.resolve_upstream_addr().await?;
         match self.endpoint.scheme {
-            DnsTransportScheme::Udp => exchange_udp(addr, query_wire).await,
-            DnsTransportScheme::Tcp => exchange_tcp(addr, query_wire).await,
+            DnsTransportScheme::Udp => {
+                if let Some(ref hook) = self.transport_hook
+                    && let Some(res) = hook(addr, query_wire.to_vec(), false).await
+                {
+                    return res;
+                }
+                exchange_udp(addr, query_wire).await
+            }
+            DnsTransportScheme::Tcp => {
+                if let Some(ref hook) = self.transport_hook
+                    && let Some(res) = hook(addr, query_wire.to_vec(), true).await
+                {
+                    return res;
+                }
+                exchange_tcp(addr, query_wire).await
+            }
             DnsTransportScheme::TcpUdp => {
-                let udp_resp = exchange_udp(addr, query_wire).await?;
+                let udp_resp = if let Some(ref hook) = self.transport_hook
+                    && let Some(res) = hook(addr, query_wire.to_vec(), false).await
+                {
+                    res?
+                } else {
+                    exchange_udp(addr, query_wire).await?
+                };
                 if let Ok(parsed) = parse_dns_message(&udp_resp)
                     && parsed.is_truncated
                 {
+                    if let Some(ref hook) = self.transport_hook
+                        && let Some(res) = hook(addr, query_wire.to_vec(), true).await
+                    {
+                        return res;
+                    }
                     return exchange_tcp(addr, query_wire).await;
                 }
                 Ok(udp_resp)

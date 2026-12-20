@@ -365,14 +365,13 @@ impl DialerGroup {
     /// Executes one 4D health-probe sweep across all members in this group and updates BPF liveness state.
     pub async fn run_probe_round(&self) {
         for member in &self.members {
+            let tcp_dim = ProbeDim {
+                is_udp: false,
+                is_ipv6: false,
+            };
+            let prev_tcp = member.is_alive(tcp_dim);
             let tcp_rtt = probe_member_tcp(&member.dialer, &self.tcp_check_url, &self.tcp_check_method).await;
-            member.record_probe(
-                ProbeDim {
-                    is_udp: false,
-                    is_ipv6: false,
-                },
-                tcp_rtt,
-            );
+            member.record_probe(tcp_dim, tcp_rtt);
             member.record_probe(
                 ProbeDim {
                     is_udp: false,
@@ -380,15 +379,22 @@ impl DialerGroup {
                 },
                 tcp_rtt,
             );
+            let now_tcp = tcp_rtt.is_some();
+            if now_tcp != prev_tcp {
+                eprintln!(
+                    "dae-rs: probe [{}] tcp4 -> {}",
+                    member.name,
+                    if now_tcp { "UP" } else { "DOWN" }
+                );
+            }
 
+            let udp_dim = ProbeDim {
+                is_udp: true,
+                is_ipv6: false,
+            };
+            let prev_udp = member.is_alive(udp_dim);
             let udp_rtt = probe_member_udp(&member.dialer, &self.udp_check_dns).await;
-            member.record_probe(
-                ProbeDim {
-                    is_udp: true,
-                    is_ipv6: false,
-                },
-                udp_rtt,
-            );
+            member.record_probe(udp_dim, udp_rtt);
             member.record_probe(
                 ProbeDim {
                     is_udp: true,
@@ -396,6 +402,14 @@ impl DialerGroup {
                 },
                 udp_rtt,
             );
+            let now_udp = udp_rtt.is_some();
+            if now_udp != prev_udp {
+                eprintln!(
+                    "dae-rs: probe [{}] udp4 -> {}",
+                    member.name,
+                    if now_udp { "UP" } else { "DOWN" }
+                );
+            }
         }
 
         if let Some(ref hook) = self.liveness_hook {

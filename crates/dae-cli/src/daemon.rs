@@ -25,7 +25,7 @@ use dae_control::{
     set_outbound_connectivity,
 };
 use dae_dns::{
-    BumpArena, DnsResolutionHook, DnsRouter, QuicInitialSniffer, ResolvedDialHost,
+    BumpArena, DnsError, DnsResolutionHook, DnsRouter, DnsUpstreamTransportHook, QuicInitialSniffer, ResolvedDialHost,
     SniffFailureCache, SniffOutcome, is_likely_quic_initial, resolve_dial_host, sniff_tcp_stream,
 };
 use dae_matcher::{CompiledRoutingEpoch, FlowQuery, GeoDataLoader};
@@ -334,9 +334,98 @@ async fn build_runtime_generation(
         }
     });
 
+    let epoch_for_dns_tx = Arc::clone(&epoch_mgr);
+    let outbound_for_dns_tx = Arc::clone(&outbound_mgr);
+    let dns_tx_hook: DnsUpstreamTransportHook = Arc::new(move |dst, query, is_tcp| {
+        let epoch_m = Arc::clone(&epoch_for_dns_tx);
+        let ob_m = Arc::clone(&outbound_for_dns_tx);
+        Box::pin(async move {
+            let active = epoch_m.load_active()?;
+            let mut sc = active.compiled.domain_matcher.alloc_scratch();
+            let dummy_src = if dst.is_ipv4() {
+                IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+            } else {
+                IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+            };
+            let decision = active.compiled.evaluate_userspace(
+                &FlowQuery {
+                    sip: dummy_src,
+                    dip: dst.ip(),
+                    sport: 53000,
+                    dport: dst.port(),
+                    is_udp: !is_tcp,
+                    dscp: 0,
+                    mac: None,
+                    pname: "",
+                    domain: None,
+                },
+                &mut sc,
+            );
+            let grp = ob_m.groups_by_id.get(&decision.outbound_id)?;
+            let dialer = match grp.select_dialer(ProbeDim {
+                is_udp: !is_tcp,
+                is_ipv6: dst.is_ipv6(),
+            }) {
+                Ok(d) => d,
+                Err(e) => return Some(Err(DnsError::Transport(format!("DNS proxy select: {e}")))),
+            };
+            let target = DialTarget {
+                host: TargetHost::Ip(dst.ip()),
+                port: dst.port(),
+            };
+            if is_tcp {
+                let mut stream = match dialer.dial_tcp(&target).await {
+                    Ok(s) => s,
+                    Err(e) => return Some(Err(DnsError::Transport(format!("DNS proxy TCP dial: {e}")))),
+                };
+                let qlen = match u16::try_from(query.len()) {
+                    Ok(l) => l,
+                    Err(_) => return Some(Err(DnsError::Wire("DNS query too large".to_owned()))),
+                };
+                if let Err(e) = stream.write_all(&qlen.to_be_bytes()).await {
+                    return Some(Err(DnsError::Transport(format!("DNS proxy TCP wlen: {e}"))));
+                }
+                if let Err(e) = stream.write_all(&query).await {
+                    return Some(Err(DnsError::Transport(format!("DNS proxy TCP wbody: {e}"))));
+                }
+                if let Err(e) = stream.flush().await {
+                    return Some(Err(DnsError::Transport(format!("DNS proxy TCP flush: {e}"))));
+                }
+                let mut rlen_buf = [0u8; 2];
+                if let Err(e) = stream.read_exact(&mut rlen_buf).await {
+                    return Some(Err(DnsError::Transport(format!("DNS proxy TCP rlen: {e}"))));
+                }
+                let rlen = u16::from_be_bytes(rlen_buf) as usize;
+                let mut resp = vec![0u8; rlen];
+                if let Err(e) = stream.read_exact(&mut resp).await {
+                    return Some(Err(DnsError::Transport(format!("DNS proxy TCP rbody: {e}"))));
+                }
+                Some(Ok(resp))
+            } else {
+                let sess = match dialer.open_udp_session().await {
+                    Ok(s) => s,
+                    Err(e) => return Some(Err(DnsError::Transport(format!("DNS proxy UDP open: {e}")))),
+                };
+                if let Err(e) = sess.send_to(&query, &target).await {
+                    return Some(Err(DnsError::Transport(format!("DNS proxy UDP send: {e}"))));
+                }
+                match tokio::time::timeout(Duration::from_secs(4), sess.recv_from()).await {
+                    Ok(Ok((payload, _))) => Some(Ok(payload.to_vec())),
+                    Ok(Err(e)) => Some(Err(DnsError::Transport(format!("DNS proxy UDP recv: {e}")))),
+                    Err(_) => Some(Err(DnsError::Transport("DNS proxy UDP timeout".to_owned()))),
+                }
+            }
+        })
+    });
+
     let mut geo = build_geodata_loader(config_path, geodata_dirs);
-    let dns_router = DnsRouter::compile(&cfg.dns, &mut geo, Some(dns_hook))
-        .map_err(|e| format!("failed to compile DNS router: {e}"))?;
+    let dns_router = DnsRouter::compile_with_transport_hook(
+        &cfg.dns,
+        &mut geo,
+        Some(dns_hook),
+        Some(dns_tx_hook),
+    )
+    .map_err(|e| format!("failed to compile DNS router: {e}"))?;
 
     Ok(ActiveRuntimeGeneration {
         config: cfg,
@@ -617,10 +706,9 @@ async fn handle_tproxy_tcp_conn(
                 .map_err(|e| e.to_string())?;
         }
 
-        let _sockhash_guard = state
-            .bpf
-            .as_ref()
-            .and_then(|b| SockHashSessionGuard::try_register(Arc::clone(b), &client, &outbound));
+        // Avoid registering `FAST_SOCK` SOCKHASH offload until `tcp_offload_redirect`
+        // properly propagates `redirect_skb` return value and FIN/EOF wakeups (prevents CLOSE_WAIT FD leak).
+        let _sockhash_guard: Option<SockHashSessionGuard> = None;
 
         if _sockhash_guard.is_none() && prefix_buf.is_empty() {
             let _ = relay_tcp_splice_zerocopy(&client, &outbound).await;
@@ -713,11 +801,19 @@ fn spawn_tproxy_udp_loop(
                 let ns = Arc::clone(&netns);
                 let dns_r = Arc::clone(&cur_gen.dns_router);
                 tokio::spawn(async move {
-                    if let Ok(reply) = dns_r.handle_query_wire(&pkt, Some(orig_dst)).await
-                        && let Ok(std_rep) = ns.bind_spoofed_udp_reply_socket(orig_dst)
-                        && let Ok(tok_rep) = tokio::net::UdpSocket::from_std(std_rep)
-                    {
-                        let _ = tok_rep.send_to(&reply, client_src).await;
+                    match dns_r.handle_query_wire(&pkt, Some(orig_dst)).await {
+                        Ok(reply) => match ns.bind_spoofed_udp_reply_socket(orig_dst) {
+                            Ok(std_rep) => match tokio::net::UdpSocket::from_std(std_rep) {
+                                Ok(tok_rep) => {
+                                    if let Err(e) = tok_rep.send_to(&reply, client_src).await {
+                                        eprintln!("dae-rs: dns reply send_to({client_src}) from {orig_dst}: {e}");
+                                    }
+                                }
+                                Err(e) => eprintln!("dae-rs: dns reply from_std: {e}"),
+                            },
+                            Err(e) => eprintln!("dae-rs: dns reply bind({orig_dst}): {e}"),
+                        },
+                        Err(e) => eprintln!("dae-rs: dns handle_query_wire({orig_dst}): {e}"),
                     }
                 });
                 continue;

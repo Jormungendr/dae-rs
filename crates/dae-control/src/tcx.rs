@@ -374,7 +374,7 @@ fn attach_cgroup_trackers(bpf: &mut Ebpf, cg_path: &Path) -> Result<(), ControlE
             program: name.to_owned(),
             source,
         })?;
-        prog.attach(&cg_file, CgroupAttachMode::AllowMultiple)
+        prog.attach(&cg_file, CgroupAttachMode::Single)
             .map_err(|e| ControlError::Info(format!("attach `{name}`: {e}")))?;
     }
 
@@ -388,7 +388,7 @@ fn attach_cgroup_trackers(bpf: &mut Ebpf, cg_path: &Path) -> Result<(), ControlE
             program: name.to_owned(),
             source,
         })?;
-        prog.attach(&cg_file, CgroupAttachMode::AllowMultiple)
+        prog.attach(&cg_file, CgroupAttachMode::Single)
             .map_err(|e| ControlError::Info(format!("attach `{name}`: {e}")))?;
     }
     Ok(())

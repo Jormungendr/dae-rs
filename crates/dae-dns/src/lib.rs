@@ -26,7 +26,7 @@ pub use sniff::{
     is_sniff_excluded_port, resolve_dial_host, sniff_http_host, sniff_quic_datagram,
     sniff_tcp_stream, sniff_tls_records,
 };
-pub use transport::{DnsUpstreamClient, DnsUpstreamEndpoint};
+pub use transport::{DnsUpstreamClient, DnsUpstreamEndpoint, DnsUpstreamTransportHook};
 pub use wire::{
     DnsParsedMessage, DnsQuestion, QCLASS_IN, QTYPE_A, QTYPE_AAAA, QTYPE_CNAME, QTYPE_HTTPS,
     QTYPE_TXT, RCODE_FORMERR, RCODE_NOERROR, RCODE_NXDOMAIN, RCODE_REFUSED, RCODE_SERVFAIL,
