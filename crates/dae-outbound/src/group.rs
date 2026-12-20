@@ -922,6 +922,10 @@ async fn probe_member_tcp(
         .await
         .ok()?
         .ok()?;
+    tokio::time::timeout(Duration::from_secs(3), stream.flush())
+        .await
+        .ok()?
+        .ok()?;
     let mut resp_head = [0u8; 16];
     let n = tokio::time::timeout(Duration::from_secs(3), stream.read(&mut resp_head))
         .await

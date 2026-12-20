@@ -438,9 +438,9 @@ impl DaeConfig {
                     )));
                 };
                 let lower = scheme.to_ascii_lowercase();
-                if !matches!(lower.as_str(), "anytls" | "hysteria2" | "hy2") {
+                if !matches!(lower.as_str(), "anytls" | "hysteria2" | "hy2" | "rage") {
                     return Err(SyntaxError::Validation(format!(
-                        "legacy protocol `{scheme}://` is retired in dae-rs; supported node protocols are `anytls://` and `hysteria2://` (`hy2://`)"
+                        "legacy protocol `{scheme}://` is retired in dae-rs; supported node protocols are `anytls://`, `hysteria2://` (`hy2://`), and `rage://`"
                     )));
                 }
             }

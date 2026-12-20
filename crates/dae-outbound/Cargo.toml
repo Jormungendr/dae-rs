@@ -13,6 +13,8 @@ dae-syntax = { workspace = true }
 dredge = { workspace = true }
 quinn = { workspace = true }
 quinn-proto = { workspace = true }
+rage-proto = { workspace = true }
+rage-simd = { workspace = true }
 rustc-hash = { workspace = true }
 rustls = { workspace = true }
 rustls-pki-types = { workspace = true }

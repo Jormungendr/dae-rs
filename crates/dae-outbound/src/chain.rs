@@ -10,6 +10,7 @@ use tokio::net::{TcpStream, UdpSocket};
 
 use crate::anytls::{AnyTlsConfig, AnyTlsDialer, resolve_dial_target_socket};
 use crate::hysteria2::{Hysteria2Config, Hysteria2Dialer};
+use crate::rage::{RageClientConfig, RageDialer};
 use crate::types::{BoxFuture, BoxedStream, DialTarget, OutboundDialer, UdpRelaySession};
 use crate::{OutboundError, OutboundProtocol};
 
@@ -332,8 +333,20 @@ fn build_single_uri_dialer(
             cfg.extra_roots = extra_roots.to_vec();
             Ok(Arc::new(Hysteria2Dialer::new(cfg)?))
         }
+        "rage" => {
+            let mut cfg = RageClientConfig::parse_uri(tag, trimmed)?;
+            if cfg.up_bytes_per_sec.is_none()
+                && global_bandwidth_tx_bps > 0
+                && global_bandwidth_rx_bps > 0
+            {
+                cfg.up_bytes_per_sec = Some(global_bandwidth_tx_bps);
+                cfg.down_bytes_per_sec = Some(global_bandwidth_rx_bps);
+            }
+            cfg.extra_roots = extra_roots.to_vec();
+            Ok(Arc::new(RageDialer::new(cfg)?))
+        }
         other => Err(OutboundError::Uri(format!(
-            "unsupported outbound scheme `{other}://` (only `anytls://` and `hysteria2://`/`hy2://` are supported)"
+            "unsupported outbound scheme `{other}://` (only `anytls://`, `hysteria2://`/`hy2://`, and `rage://` are supported)"
         ))),
     }
 }

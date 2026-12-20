@@ -71,7 +71,7 @@ pub async fn load_all_nodes(
             };
             if !matches!(
                 scheme.trim().to_ascii_lowercase().as_str(),
-                "anytls" | "hysteria2" | "hy2"
+                "anytls" | "hysteria2" | "hy2" | "rage"
             ) {
                 continue;
             }

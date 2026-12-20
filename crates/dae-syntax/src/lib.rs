@@ -60,7 +60,9 @@ mod tests {
             node {
                 a: 'anytls://secret@edge1.example.com:443?sni=edge1.example.com'
                 h: 'hysteria2://auth@edge2.example.com:443?upmbps=100&downmbps=500&cc_override=bbr3'
+                r: 'rage://token@edge3.example.com:443?mimic=webrtc&ports=20000-50000'
                 chain: 'anytls://p@1.1.1.1:443 -> hy2://p@2.2.2.2:443'
+                rchain: 'rage://p@3.3.3.3:443 -> anytls://p@4.4.4.4:443'
             }
             group {
                 g { policy: min_moving_avg }

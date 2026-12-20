@@ -12,7 +12,7 @@ use aya::{
     maps::{Array, Map, SockHash, SockMap},
     programs::{
         CgroupAttachMode, CgroupSock, CgroupSockAddr, LinkOrder, NetworkInterface,
-        SchedClassifier, SkMsg, SkSkb, SockOps, TcAttach, TcAttachType, Xdp, XdpMode,
+        SchedClassifier, SkLookup, SkMsg, SkSkb, SockOps, TcAttach, TcAttachType, Xdp, XdpMode,
     },
 };
 use dae_abi::{DaeEventRate, DaeParam, TuplesKey};
@@ -105,7 +105,7 @@ impl AttachedDataplane {
             sock_map.set(2, &listeners.tcp6, 0)?;
         }
 
-        // 3. Load and attach `tc_dae0peer_ingress` inside `daens` via dedicated `setns` worker thread.
+        // 3. Load and attach `tc_dae0peer_ingress` + `daens_tproxy_lookup` inside `daens` via dedicated `setns` worker thread.
         let peer_ifindex = netns.dae0peer_ifindex;
         bpf = netns.run_in_netns(move || {
             attach_tcx_program(
@@ -115,6 +115,21 @@ impl AttachedDataplane {
                 TcAttachType::Ingress,
                 LinkOrder::first(),
             )?;
+            if let Some(prog_any) = bpf.program_mut("daens_tproxy_lookup") {
+                let sk_prog: &mut SkLookup = prog_any
+                    .try_into()
+                    .map_err(|e| ControlError::Info(format!("`daens_tproxy_lookup` type mismatch: {e}")))?;
+                sk_prog.load().map_err(|source| ControlError::VerifierRejected {
+                    program: "daens_tproxy_lookup".to_owned(),
+                    source,
+                })?;
+                let ns_file = File::open("/proc/thread-self/ns/net")
+                    .or_else(|_| File::open("/proc/self/ns/net"))
+                    .map_err(|e| ControlError::Info(format!("open daens netns fd for sk_lookup: {e}")))?;
+                let _ = sk_prog
+                    .attach(ns_file)
+                    .map_err(|e| ControlError::Info(format!("attach `daens_tproxy_lookup`: {e}")))?;
+            }
             Ok(bpf)
         })?;
 

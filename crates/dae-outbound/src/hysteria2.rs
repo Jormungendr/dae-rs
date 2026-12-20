@@ -119,7 +119,7 @@ impl PortHopConfig {
     }
 }
 
-fn extract_authority_port_spec(raw_uri: &str) -> Option<&str> {
+pub(crate) fn extract_authority_port_spec(raw_uri: &str) -> Option<&str> {
     let (_, rest) = raw_uri.trim().split_once("://")?;
     let before_frag = rest.split_once('#').map_or(rest, |(a, _)| a);
     let before_query = before_frag.split_once('?').map_or(before_frag, |(a, _)| a);
@@ -142,7 +142,7 @@ fn extract_authority_port_spec(raw_uri: &str) -> Option<&str> {
     }
 }
 
-fn parse_hop_interval(raw: &str) -> Result<Duration, OutboundError> {
+pub(crate) fn parse_hop_interval(raw: &str) -> Result<Duration, OutboundError> {
     let s = raw.trim().to_ascii_lowercase();
     let num_end = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
     let num = s[..num_end]
@@ -444,7 +444,7 @@ impl SalamanderGsoCodec {
 /// Custom `quinn::AsyncUdpSocket` transparently applying Hysteria2 Salamander XOR obfuscation
 /// with stride-aware Linux `UDP_SEGMENT` (GSO) & `UDP_GRO` batch offloading via `quinn::udp::UdpSocketState`.
 #[derive(Debug)]
-struct PortHopState {
+pub(crate) struct PortHopState {
     canonical_dst: SocketAddr,
     cfg: PortHopConfig,
     start: Instant,
@@ -453,7 +453,7 @@ struct PortHopState {
 }
 
 impl PortHopState {
-    fn new(canonical_dst: SocketAddr, cfg: PortHopConfig) -> Self {
+    pub(crate) fn new(canonical_dst: SocketAddr, cfg: PortHopConfig) -> Self {
         let initial_port = cfg.pick_port();
         let next_ms = cfg.interval.as_millis() as u64;
         Self {
@@ -465,7 +465,7 @@ impl PortHopState {
         }
     }
 
-    fn rewrite_send_dst(&self, dst: SocketAddr) -> SocketAddr {
+    pub(crate) fn rewrite_send_dst(&self, dst: SocketAddr) -> SocketAddr {
         if dst.ip() != self.canonical_dst.ip() {
             return dst;
         }
@@ -490,7 +490,7 @@ impl PortHopState {
         SocketAddr::new(dst.ip(), self.current_port.load(Ordering::Relaxed))
     }
 
-    fn rewrite_recv_meta(&self, meta: &mut [quinn::udp::RecvMeta]) {
+    pub(crate) fn rewrite_recv_meta(&self, meta: &mut [quinn::udp::RecvMeta]) {
         for m in meta {
             if m.addr.ip() == self.canonical_dst.ip() && self.cfg.contains(m.addr.port()) {
                 m.addr = self.canonical_dst;

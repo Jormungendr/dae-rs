@@ -111,8 +111,16 @@ pub(crate) async fn run_daemon(opts: RunDaemonOptions) -> Result<(), String> {
     };
 
     // 1. Bootstrap isolated `daens` + `dae0 <-> dae0peer` (`netkit` L2 preferred) + `IP_TRANSPARENT` sockets.
-    let (netns, std_listeners) = DaeNetns::bootstrap("dae0", "dae0peer", cfg.global.tproxy_port)
-        .map_err(|e| format!("failed to bootstrap daens/netkit: {e}"))?;
+    let link_mtu = wan_infos
+        .iter()
+        .chain(lan_infos.iter())
+        .map(|i| i.mtu)
+        .filter(|&m| m >= 576)
+        .min()
+        .unwrap_or(1500);
+    let (netns, std_listeners) =
+        DaeNetns::bootstrap_with_mtu("dae0", "dae0peer", cfg.global.tproxy_port, link_mtu)
+            .map_err(|e| format!("failed to bootstrap daens/netkit: {e}"))?;
     let netns = Arc::new(netns);
     let link_backend = format!("{:?}", netns.link_kind);
 

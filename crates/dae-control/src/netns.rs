@@ -151,6 +151,15 @@ impl DaeNetns {
         peer_link_name: &str,
         tproxy_port: u16,
     ) -> Result<(Self, TransparentListeners), ControlError> {
+        Self::bootstrap_with_mtu(host_link_name, peer_link_name, tproxy_port, 10_000)
+    }
+
+    pub fn bootstrap_with_mtu(
+        host_link_name: &str,
+        peer_link_name: &str,
+        tproxy_port: u16,
+        mtu: u32,
+    ) -> Result<(Self, TransparentListeners), ControlError> {
         let netns_fd = create_ephemeral_netns_fd()?;
         let mut nl = RtNetlink::open()?;
 
@@ -158,7 +167,7 @@ impl DaeNetns {
         let _ = nl.delete_link_by_name(host_link_name);
         let _ = nl.delete_link_by_name(peer_link_name);
 
-        let link_kind = nl.create_virtual_pair(host_link_name, peer_link_name, 10_000)?;
+        let link_kind = nl.create_virtual_pair(host_link_name, peer_link_name, mtu)?;
         let (dae0_ifindex, _, _) = nl.get_link_by_name(host_link_name)?;
         let (host_peer_ifindex, _, _) = nl.get_link_by_name(peer_link_name)?;
 
@@ -436,6 +445,12 @@ fn bind_transparent_udp_reply(spoof_src: SocketAddr) -> Result<std::net::UdpSock
     if spoof_src.is_ipv4() {
         set_sockopt_int(fd.as_raw_fd(), libc::SOL_IP, libc::IP_TRANSPARENT, 1)?;
         set_sockopt_int(fd.as_raw_fd(), libc::SOL_IP, libc::IP_FREEBIND, 1)?;
+        set_sockopt_int(
+            fd.as_raw_fd(),
+            libc::SOL_IP,
+            libc::IP_MTU_DISCOVER,
+            libc::IP_PMTUDISC_DONT,
+        )?;
     } else {
         set_sockopt_int(
             fd.as_raw_fd(),

@@ -11,6 +11,7 @@ pub mod chain;
 pub mod congestion;
 pub mod group;
 pub mod hysteria2;
+pub mod rage;
 pub mod subscription;
 pub mod types;
 
@@ -37,9 +38,10 @@ pub use group::{
     ProbeDim,
 };
 pub use hysteria2::{
-    Hysteria2Config, Hysteria2Dialer, Hysteria2Server, SalamanderGsoCodec, SalamanderUdpSocket,
-    parse_rate_to_bytes_per_sec,
+    Hysteria2Config, Hysteria2Dialer, Hysteria2Server, PortHopConfig, SalamanderGsoCodec,
+    SalamanderUdpSocket, parse_rate_to_bytes_per_sec,
 };
+pub use rage::{RageCarrierKind, RageClientConfig, RageDialer};
 pub use subscription::{
     CatalogNode, decode_base64_flexible, decode_subscription_text, load_all_nodes,
 };
@@ -66,6 +68,7 @@ pub enum OutboundProtocol {
     Block,
     AnyTls,
     Hysteria2,
+    Rage,
 }
 
 #[derive(Debug, Error)]

@@ -31,9 +31,11 @@ dae-outbound = { path = "crates/dae-outbound" }
 dae-dns = { path = "crates/dae-dns" }
 dae-control = { path = "crates/dae-control" }
 
-# Local Dredge SIMD multi-pattern foundation
+# Local Dredge SIMD multi-pattern foundation & shared Rage v1 protocol crate
 dredge = { path = "../../NozdormuCDN/dredge/crates/dredge" }
 dredge-chimera = { path = "../../NozdormuCDN/dredge/crates/dredge-chimera" }
+rage-simd = { path = "../hysteria-rs/crates/rage-simd" }
+rage-proto = { path = "../hysteria-rs/crates/rage-proto" }
 crc32fast = "1.5"
 
 # Allocator & Exclusive Cryptography / TLS / QUIC stack (Dual-whitelist: libmimalloc-sys + aws-lc-sys)

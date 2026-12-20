@@ -288,6 +288,11 @@ fn load_and_describe_program(
             let id = p.info().map_err(|e| ControlError::Info(e.to_string()))?.id();
             Ok(("sk_msg", id))
         }
+        Program::SkLookup(p) => {
+            p.load().map_err(wrap_err)?;
+            let id = p.info().map_err(|e| ControlError::Info(e.to_string()))?.id();
+            Ok(("sk_lookup", id))
+        }
         Program::KProbe(p) => {
             p.load().map_err(wrap_err)?;
             let id = p.info().map_err(|e| ControlError::Info(e.to_string()))?.id();

@@ -422,6 +422,8 @@ dependencies = [
  "dredge",
  "quinn",
  "quinn-proto",
+ "rage-proto",
+ "rage-simd",
  "rustc-hash",
  "rustls",
  "rustls-pki-types",
@@ -899,6 +901,28 @@ name = "r-efi"
 version = "7.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
+
+[[package]]
+name = "rage-proto"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "bytes",
+ "quinn",
+ "quinn-proto",
+ "rage-simd",
+ "rustc-hash",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "rage-simd"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "thiserror",
+]
 
 [[package]]
 name = "rand"

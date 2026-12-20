@@ -45,6 +45,20 @@ pub struct ParsedPacket {
     pub l4_mask: u8,
     pub ipver_mask: u8,
     pub tcp_flags: u8,
+    pub is_first_frag: u8,
+    pub frag_id: u32,
+}
+
+/// Minimal L3 + fragment metadata parsed even for non-initial IPv4/IPv6 fragments.
+#[derive(Clone, Copy)]
+pub struct IpFragInfo {
+    pub sip: Ip6AddrBytes,
+    pub dip: Ip6AddrBytes,
+    pub smac: [u8; 6],
+    pub dmac: [u8; 6],
+    pub frag_id: u32,
+    pub l4proto: u8,
+    pub is_non_initial: bool,
 }
 
 #[inline(always)]
@@ -93,6 +107,110 @@ const fn is_ipv6_ext(nexthdr: u8) -> bool {
     )
 }
 
+/// Parses L2 MACs, L3 source/destination IPs, and IPv4/IPv6 fragment identity for any fragment.
+#[inline(always)]
+pub fn parse_ip_frag_info(data: usize, data_end: usize, mut off: usize) -> Option<IpFragInfo> {
+    let mut smac = [0u8; 6];
+    let mut dmac = [0u8; 6];
+
+    if off == ETH_HLEN {
+        let eth = read_bytes::<14>(data, data_end, 0)?;
+        dmac.copy_from_slice(&eth[0..6]);
+        smac.copy_from_slice(&eth[6..12]);
+        let mut proto = u16::from_be_bytes([eth[12], eth[13]]);
+
+        let mut vlan_idx = 0;
+        while vlan_idx < MAX_VLAN_TAGS {
+            if proto != ETH_P_8021Q && proto != ETH_P_8021AD {
+                break;
+            }
+            let vhdr = read_bytes::<4>(data, data_end, off)?;
+            proto = u16::from_be_bytes([vhdr[2], vhdr[3]]);
+            off += 4;
+            vlan_idx += 1;
+        }
+    }
+
+    let first_byte = read_bytes::<1>(data, data_end, off)?[0];
+    let version = first_byte >> 4;
+
+    if version == 4 {
+        let ip4 = read_bytes::<20>(data, data_end, off)?;
+        let ihl = usize::from(ip4[0] & 0x0f) * 4;
+        if ihl < 20 {
+            return None;
+        }
+        let frag_id = u32::from(u16::from_be_bytes([ip4[4], ip4[5]]));
+        let frag_word = u16::from_be_bytes([ip4[6], ip4[7]]);
+        let is_non_initial = (frag_word & 0x1fff) != 0;
+        let l4proto = ip4[9];
+        let saddr_be = u32::from_ne_bytes([ip4[12], ip4[13], ip4[14], ip4[15]]);
+        let daddr_be = u32::from_ne_bytes([ip4[16], ip4[17], ip4[18], ip4[19]]);
+        Some(IpFragInfo {
+            sip: Ip6AddrBytes::from_ipv4_be(saddr_be),
+            dip: Ip6AddrBytes::from_ipv4_be(daddr_be),
+            smac,
+            dmac,
+            frag_id,
+            l4proto,
+            is_non_initial,
+        })
+    } else if version == 6 {
+        let ip6 = read_bytes::<40>(data, data_end, off)?;
+        let mut nexthdr = ip6[6];
+        let mut s_oct = [0u8; 16];
+        let mut d_oct = [0u8; 16];
+        s_oct.copy_from_slice(&ip6[8..24]);
+        d_oct.copy_from_slice(&ip6[24..40]);
+
+        let mut ext_off = off + 40;
+        let mut frag_id = 0u32;
+        let mut is_non_initial = false;
+        let mut step = 0;
+        while step < MAX_IPV6_EXT_HEADERS {
+            if nexthdr == IPPROTO_NONE {
+                return None;
+            }
+            if !is_ipv6_ext(nexthdr) {
+                break;
+            }
+            if nexthdr == IPPROTO_FRAGMENT {
+                let frag = read_bytes::<8>(data, data_end, ext_off)?;
+                let frag_word = u16::from_be_bytes([frag[2], frag[3]]);
+                is_non_initial = (frag_word & 0xfff8) != 0;
+                frag_id = u32::from_be_bytes([frag[4], frag[5], frag[6], frag[7]]);
+                nexthdr = frag[0];
+                ext_off += 8;
+                if is_non_initial {
+                    break;
+                }
+            } else {
+                let hdr2 = read_bytes::<2>(data, data_end, ext_off)?;
+                let cur = nexthdr;
+                nexthdr = hdr2[0];
+                let ext_len = if cur == IPPROTO_AH {
+                    (usize::from(hdr2[1]) + 2) * 4
+                } else {
+                    (usize::from(hdr2[1]) + 1) * 8
+                };
+                ext_off += ext_len;
+            }
+            step += 1;
+        }
+        Some(IpFragInfo {
+            sip: Ip6AddrBytes::from_ipv6_octets(s_oct),
+            dip: Ip6AddrBytes::from_ipv6_octets(d_oct),
+            smac,
+            dmac,
+            frag_id,
+            l4proto: nexthdr,
+            is_non_initial,
+        })
+    } else {
+        None
+    }
+}
+
 /// Dissects a raw packet (`data..data_end`) starting at `l3_base` (`14` for Ethernet L2, `0` for raw L3).
 #[inline(always)]
 pub fn parse_packet_direct(data: usize, data_end: usize, mut off: usize) -> Option<ParsedPacket> {
@@ -120,7 +238,7 @@ pub fn parse_packet_direct(data: usize, data_end: usize, mut off: usize) -> Opti
     let first_byte = read_bytes::<1>(data, data_end, off)?[0];
     let version = first_byte >> 4;
 
-    let (sip, dip, dscp, ipver_mask, l4proto, l4_off) = if version == 4 {
+    let (sip, dip, dscp, ipver_mask, l4proto, l4_off, is_first_frag, frag_id) = if version == 4 {
         let ip4 = read_bytes::<20>(data, data_end, off)?;
         let ihl = usize::from(ip4[0] & 0x0f) * 4;
         if ihl < 20 {
@@ -131,6 +249,12 @@ pub fn parse_packet_direct(data: usize, data_end: usize, mut off: usize) -> Opti
         if (frag_off & 0x1fff) != 0 {
             return None;
         }
+        let is_first_frag = u8::from((frag_off & 0x2000) != 0);
+        let frag_id = if is_first_frag != 0 {
+            u32::from(u16::from_be_bytes([ip4[4], ip4[5]]))
+        } else {
+            0
+        };
         let dscp = ip4[1] >> 2;
         let proto = ip4[9];
         let saddr_be = u32::from_ne_bytes([ip4[12], ip4[13], ip4[14], ip4[15]]);
@@ -142,6 +266,8 @@ pub fn parse_packet_direct(data: usize, data_end: usize, mut off: usize) -> Opti
             IPVER_MASK_V4,
             proto,
             off + ihl,
+            is_first_frag,
+            frag_id,
         )
     } else if version == 6 {
         let ip6 = read_bytes::<40>(data, data_end, off)?;
@@ -153,6 +279,8 @@ pub fn parse_packet_direct(data: usize, data_end: usize, mut off: usize) -> Opti
         d_oct.copy_from_slice(&ip6[24..40]);
 
         let mut ext_off = off + 40;
+        let mut is_first_frag = 0u8;
+        let mut frag_id = 0u32;
         let mut step = 0;
         while step < MAX_IPV6_EXT_HEADERS {
             if nexthdr == IPPROTO_NONE {
@@ -166,6 +294,10 @@ pub fn parse_packet_direct(data: usize, data_end: usize, mut off: usize) -> Opti
                 let frag_off = u16::from_be_bytes([frag[2], frag[3]]);
                 if (frag_off & 0xfff8) != 0 {
                     return None;
+                }
+                if (frag_off & 0x0001) != 0 {
+                    is_first_frag = 1;
+                    frag_id = u32::from_be_bytes([frag[4], frag[5], frag[6], frag[7]]);
                 }
                 nexthdr = frag[0];
                 ext_off += 8;
@@ -192,6 +324,8 @@ pub fn parse_packet_direct(data: usize, data_end: usize, mut off: usize) -> Opti
             IPVER_MASK_V6,
             nexthdr,
             ext_off,
+            is_first_frag,
+            frag_id,
         )
     } else {
         return None;
@@ -232,6 +366,8 @@ pub fn parse_packet_direct(data: usize, data_end: usize, mut off: usize) -> Opti
         l4_mask,
         ipver_mask,
         tcp_flags,
+        is_first_frag,
+        frag_id,
     })
 }
 

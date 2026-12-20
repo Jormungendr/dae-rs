@@ -29,19 +29,19 @@ use aya_ebpf::{
         bpf_skb_pull_data, bpf_skb_store_bytes, bpf_sock_hash_update,
     },
     macros::{
-        btf_map, cgroup_sock, cgroup_sock_addr, classifier, kprobe, sk_msg, sock_ops,
+        btf_map, cgroup_sock, cgroup_sock_addr, classifier, kprobe, sk_lookup, sk_msg, sock_ops,
         stream_verdict,
     },
     programs::{
-        ProbeContext, SkBuffContext, SkMsgContext, SockAddrContext, SockContext, SockOpsContext,
-        TcContext,
+        ProbeContext, SkBuffContext, SkLookupContext, SkMsgContext, SockAddrContext, SockContext,
+        SockOpsContext, TcContext,
     },
 };
 use dae_abi::{
     ARENA_STAT_COOKIE_HITS, ARENA_STAT_FIB_REDIRECTS, ARENA_STAT_SK_ASSIGN,
     ARENA_STAT_SKMSG_REDIRECTS, ARENA_STAT_SOCKOPS_RETRANS, ARENA_STAT_SOCKOPS_RTT,
     ARENA_SUPERBLOCK_OFFSET, ArenaCookieEntry, BPF_F_MMAPABLE_FLAG, BPF_MAP_TYPE_ARENA_ID,
-    BPF_STAT_EVENT_DROP, BPF_STAT_MAX, BPF_STAT_PARSE_UNSUPPORTED_L4,
+    BPF_STAT_EVENT_DROP, BPF_STAT_FRAG_TAIL_PASSED, BPF_STAT_MAX, BPF_STAT_PARSE_UNSUPPORTED_L4,
     BPF_STAT_REDIRECT_REBIND_REJECTED, BPF_STAT_STATELESS_TCP_PASSTHROUGH,
     BPF_STAT_TCP_CONN_OVERFLOW, BPF_STAT_UDP_CONN_OVERFLOW, BPF_STAT_UNSOLICITED_UDP_SEEN,
     COOKIE_FLAG_HAS_PID, COOKIE_FLAG_SHORTCIRCUIT, CompactRule, ConnState, DAE_ARENA_PAGES,
@@ -61,8 +61,8 @@ use dae_ebpf_common::{
     anchor_arena_map, bpf_arena_atomic_add_u64, bpf_arena_load_u16, bpf_arena_load_u32,
     bpf_arena_load_u8, bpf_arena_lookup_conn_sc, bpf_arena_lookup_cookie_sc,
     bpf_arena_lookup_domain_sc, bpf_arena_upsert_conn_sc, bpf_arena_upsert_cookie_sc,
-    eval_compact_rule, parse_packet_direct, superblock_liveness_offset, superblock_stat_offset,
-    telemetry_slot_offset,
+    eval_compact_rule, parse_ip_frag_info, parse_packet_direct, superblock_liveness_offset,
+    superblock_stat_offset, telemetry_slot_offset,
 };
 
 #[repr(C)]
@@ -215,6 +215,53 @@ static BPF_STATS: PerCpuArray<u64, BPF_STAT_MAX> = PerCpuArray::new();
 
 #[btf_map]
 static DIRECT_STATS: PerCpuArray<DirectStatsValue, DIRECT_STATS_KEY_NUM> = PerCpuArray::new();
+
+const FRAG_ACT_PASS: u8 = 0;
+const FRAG_ACT_SHOT: u8 = 1;
+const FRAG_ACT_REDIRECT_DAE0: u8 = 2;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FragTrackKey {
+    sip: Ip6AddrBytes,
+    dip: Ip6AddrBytes,
+    frag_id: u32,
+    l4proto: u8,
+    is_wan: u8,
+    pad: [u8; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FragTrackVal {
+    action: u8,
+    pad: [u8; 3],
+    mark: u32,
+}
+
+#[btf_map]
+static FRAG_TRACK: LruHashMap<FragTrackKey, FragTrackVal, 4096> = LruHashMap::new();
+
+#[inline(always)]
+fn record_first_frag(pkt: &dae_ebpf_common::ParsedPacket, is_wan: bool, action: u8, mark: u32) {
+    if pkt.is_first_frag == 0 {
+        return;
+    }
+    let key = FragTrackKey {
+        sip: pkt.key.sip,
+        dip: pkt.key.dip,
+        frag_id: pkt.frag_id,
+        l4proto: pkt.key.l4proto,
+        is_wan: u8::from(is_wan),
+        pad: [0; 2],
+    };
+    let val = FragTrackVal {
+        action,
+        pad: [0; 3],
+        mark,
+    };
+    let _ = FRAG_TRACK.insert(&key, &val, u64::from(BPF_ANY));
+}
 
 #[btf_map]
 static EVENT_RINGBUF: RingBuf<DaeEvent, EVENT_RINGBUF_BYTES> = RingBuf::new();
@@ -802,10 +849,40 @@ fn tc_step1_parse_and_fastpath(
         return TC_ACT_UNSPEC;
     };
     let Some(parsed) = parse_packet_direct(ctx.data(), ctx.data_end(), l3_off) else {
+        if let Some(finfo) = parse_ip_frag_info(ctx.data(), ctx.data_end(), l3_off)
+            && finfo.is_non_initial
+        {
+            let fkey = FragTrackKey {
+                sip: finfo.sip,
+                dip: finfo.dip,
+                frag_id: finfo.frag_id,
+                l4proto: finfo.l4proto,
+                is_wan: u8::from(is_wan),
+                pad: [0; 2],
+            };
+            if let Some(fval) = unsafe { FRAG_TRACK.get(&fkey) } {
+                bump_stat(BPF_STAT_FRAG_TAIL_PASSED);
+                return match fval.action {
+                    FRAG_ACT_SHOT => TC_ACT_SHOT,
+                    FRAG_ACT_REDIRECT_DAE0 => {
+                        unsafe { (*r_ptr).l4_listener = 0 };
+                        STEP_DO_REDIRECT_DAE0
+                    }
+                    _ => {
+                        ctx.skb.set_mark(fval.mark);
+                        TC_ACT_UNSPEC
+                    }
+                };
+            }
+        }
         bump_stat(BPF_STAT_PARSE_UNSUPPORTED_L4);
         return TC_ACT_UNSPEC;
     };
-    let l4_listener = listener_l4proto_for_packet(&parsed);
+    let l4_listener = if parsed.is_first_frag != 0 {
+        0
+    } else {
+        listener_l4proto_for_packet(&parsed)
+    };
     let is_tcp = parsed.key.l4proto == IPPROTO_TCP;
     let is_new_syn = is_tcp && is_tcp_pure_syn(parsed.tcp_flags);
     let is_fin_rst = is_tcp && is_tcp_fin_or_rst(parsed.tcp_flags);
@@ -845,9 +922,11 @@ fn tc_step1_parse_and_fastpath(
                 return TC_ACT_UNSPEC;
             }
             if meta.outbound == OUTBOUND_BLOCK {
+                record_first_frag(&r.pkt, is_wan, FRAG_ACT_SHOT, 0);
                 return TC_ACT_SHOT;
             }
             if meta.outbound == OUTBOUND_DIRECT && (!is_wan || meta.mark == 0) {
+                record_first_frag(&r.pkt, is_wan, FRAG_ACT_PASS, meta.mark);
                 ctx.skb.set_mark(meta.mark);
                 if !is_wan
                     && l3_off == ETH_HLEN
@@ -859,11 +938,13 @@ fn tc_step1_parse_and_fastpath(
                 return TC_ACT_UNSPEC;
             }
             if !is_wan
+                && r.pkt.is_first_frag == 0
                 && unsafe { bpf_arena_load_u8(ARENA_SUPERBLOCK_OFFSET + 21) } != 0
                 && try_lan_sk_assign(skb_ptr, &r.pkt)
             {
                 return TC_ACT_OK;
             }
+            record_first_frag(&r.pkt, is_wan, FRAG_ACT_REDIRECT_DAE0, 0);
             let rate = EVENT_RATE.load();
             publish_redirect_track(skb_ptr, &r.pkt, is_wan, now, rate.redirect_rebind_stale_ns);
             return STEP_DO_REDIRECT_DAE0;
@@ -898,12 +979,15 @@ fn tc_step1_parse_and_fastpath(
                 return TC_ACT_UNSPEC;
             }
             if meta.outbound == OUTBOUND_BLOCK {
+                record_first_frag(&r.pkt, is_wan, FRAG_ACT_SHOT, 0);
                 return TC_ACT_SHOT;
             }
             if meta.outbound == OUTBOUND_DIRECT && (!is_wan || meta.mark == 0) {
+                record_first_frag(&r.pkt, is_wan, FRAG_ACT_PASS, meta.mark);
                 ctx.skb.set_mark(meta.mark);
                 return TC_ACT_UNSPEC;
             }
+            record_first_frag(&r.pkt, is_wan, FRAG_ACT_REDIRECT_DAE0, 0);
             let rate = EVENT_RATE.load();
             publish_redirect_track(skb_ptr, &r.pkt, is_wan, now, rate.redirect_rebind_stale_ns);
             return STEP_DO_REDIRECT_DAE0;
@@ -986,6 +1070,7 @@ fn tc_step3_commit_and_act(
         if rate.window_ns > 0 {
             emit_scratch_event(now, DAE_EVENT_BLOCKED);
         }
+        record_first_frag(&r.pkt, is_wan, FRAG_ACT_SHOT, 0);
         return TC_ACT_SHOT;
     }
     if is_wan && !outbound_is_alive(r.outbound, &r.pkt) {
@@ -1025,6 +1110,7 @@ fn tc_step3_commit_and_act(
     }
 
     if direct_pass {
+        record_first_frag(&r.pkt, is_wan, FRAG_ACT_PASS, r.mark);
         ctx.skb.set_mark(r.mark);
         if !is_wan
             && l3_off == ETH_HLEN
@@ -1047,11 +1133,13 @@ fn tc_step3_commit_and_act(
     r.handoff.pname = r.pname;
     let _ = ROUTING_HANDOFF.insert(&sc.tuple_key, &r.handoff, u64::from(BPF_ANY));
     if !is_wan
+        && r.pkt.is_first_frag == 0
         && unsafe { bpf_arena_load_u8(ARENA_SUPERBLOCK_OFFSET + 21) } != 0
         && try_lan_sk_assign(skb_ptr, &r.pkt)
     {
         return TC_ACT_OK;
     }
+    record_first_frag(&r.pkt, is_wan, FRAG_ACT_REDIRECT_DAE0, 0);
     publish_redirect_track(skb_ptr, &r.pkt, is_wan, now, rate.redirect_rebind_stale_ns);
     STEP_DO_REDIRECT_DAE0
 }
@@ -1197,6 +1285,16 @@ pub fn tc_dae0peer_ingress(ctx: TcContext) -> i32 {
     TC_ACT_OK
 }
 
+#[sk_lookup]
+pub fn daens_tproxy_lookup(ctx: SkLookupContext) -> u32 {
+    // SAFETY: kernel guarantees `ctx.lookup` points to a live `bpf_sk_lookup`.
+    let proto = unsafe { (*ctx.lookup).protocol };
+    if proto == u32::from(IPPROTO_UDP) {
+        let _ = LISTEN_SOCKETS.redirect_sk_lookup(&ctx, 1, 0);
+    }
+    SK_PASS
+}
+
 #[classifier]
 pub fn tc_dae0_ingress(ctx: TcContext) -> i32 {
     let len = ctx.len();
@@ -1204,12 +1302,12 @@ pub fn tc_dae0_ingress(ctx: TcContext) -> i32 {
     let skb_ptr = ctx.as_ptr().cast::<aya_ebpf::bindings::__sk_buff>();
     let _ = unsafe { bpf_skb_pull_data(skb_ptr, pull) };
 
-    let Some(pkt) = parse_packet_direct(ctx.data(), ctx.data_end(), ETH_HLEN) else {
+    let Some(info) = parse_ip_frag_info(ctx.data(), ctx.data_end(), ETH_HLEN) else {
         return TC_ACT_OK;
     };
     let rtuple = RedirectTuple {
-        sip: pkt.key.dip,
-        dip: pkt.key.sip,
+        sip: info.dip,
+        dip: info.sip,
     };
     let Some(entry_ptr) = REDIRECT_TRACK.get_ptr_mut(&rtuple) else {
         return TC_ACT_OK;
@@ -1217,7 +1315,7 @@ pub fn tc_dae0_ingress(ctx: TcContext) -> i32 {
     // SAFETY: Copy out the 32-byte `TrackedRedirectEntry` and refresh timestamp if publisher MAC matches.
     let entry = unsafe {
         let e = &mut *entry_ptr;
-        if pkt.smac == e.base.smac && pkt.dmac == e.base.dmac {
+        if info.smac == e.base.smac && info.dmac == e.base.dmac {
             e.base.last_seen_ns = bpf_ktime_get_ns();
         }
         *e
