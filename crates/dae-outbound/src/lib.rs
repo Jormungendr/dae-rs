@@ -41,7 +41,9 @@ pub use hysteria2::{
     Hysteria2Config, Hysteria2Dialer, Hysteria2Server, PortHopConfig, SalamanderGsoCodec,
     SalamanderUdpSocket, parse_rate_to_bytes_per_sec,
 };
-pub use rage::{RageCarrierKind, RageClientConfig, RageDialer};
+pub use rage::{
+    RageCarrierKind, RageCcMode, RageCcRegime, RageCcTelemetry, RageClientConfig, RageDialer,
+};
 pub use subscription::{
     CatalogNode, decode_base64_flexible, decode_subscription_text, load_all_nodes,
 };

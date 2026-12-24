@@ -210,6 +210,20 @@ impl DaeNetns {
 
                 let _ = write_sysctl("/proc/sys/net/ipv4/conf/all/rp_filter", "0");
                 let _ = write_sysctl("/proc/sys/net/ipv4/conf/default/rp_filter", "0");
+                let _ = write_sysctl(
+                    &format!("/proc/sys/net/ipv4/conf/{peer_name_owned}/rp_filter"),
+                    "0",
+                );
+                // When `src_valid_mark=1` (e.g. OpenWrt/ImmortalWrt), `fib_validate_source`
+                // passes `skb->mark` (0x8000000) into rule table 2023 (`local default dev lo`),
+                // classifying client source IPs as RTN_LOCAL and dropping redirected packets
+                // as martian sources unless `accept_local=1` is enabled inside `daens`.
+                let _ = write_sysctl("/proc/sys/net/ipv4/conf/all/accept_local", "1");
+                let _ = write_sysctl("/proc/sys/net/ipv4/conf/default/accept_local", "1");
+                let _ = write_sysctl(
+                    &format!("/proc/sys/net/ipv4/conf/{peer_name_owned}/accept_local"),
+                    "1",
+                );
 
                 let listeners = bind_transparent_sockets(tproxy_port)?;
                 Ok((peer_ifindex, peer_mac, listeners))

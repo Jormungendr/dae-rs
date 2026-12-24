@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //! `Rage v1` (`rage://`) outbound client dialer for `dae-rs`:
-//! - L0: Hardware-accelerated `AES-128-GCM` (`aws-lc-rs`) + authenticated mimic header (`webrtc`/`dtls`/`stun`/`raw`)
-//! - L1: `1-RTT` pipelined TCP streams + interned-address Micro-FEC UDP datagrams
-//! - L2: Policer-aware adaptive `RageCcController` (no Brutal 5x storm)
+//! - L0: Hardware-accelerated `AEGIS-128X2` (`rage-simd`) + `X-Wing` PQ hybrid / `PSK-Elligator2` + authenticated mimic header (`webrtc`/`dtls`/`stun`/`raw`)
+//! - L1: `1-RTT` pipelined TCP streams + interned-address dynamic Cauchy `GF(2^8)` Micro-FEC UDP datagrams
+//! - L2: Tuning-free `SSCP-PROB` `RageCcController` (with `cc=legacy` rollback) & lock-free `RageCcTelemetry` driving adaptive FEC parity
 //! - L3: Dynamic port hopping (`ports=20000-50000`) + automatic TCP `:443` TLS 1.3 stealth fallback & QUIC failback
-//! - L4: Early-handshake `MorphingStream` shaping (first 4 writes only)
+//! - L4: Early-handshake `MorphingStream` shaping (first 6 writes only)
 
 use std::fmt::Debug;
 use std::future::Future;
@@ -20,9 +20,10 @@ use bytes::Bytes;
 use quinn::crypto::rustls::QuicClientConfig;
 use quinn::{
     AsyncUdpSocket, ClientConfig as QuinnClientConfig, Connection, Endpoint, EndpointConfig,
-    MtuDiscoveryConfig, RecvStream, SendStream, TokioRuntime, TransportConfig, UdpPoller,
+    MtuDiscoveryConfig, RecvStream, SendStream, TokioRuntime, TransportConfig, UdpPoller, VarInt,
 };
 use rage_proto::cc::RageCcConfig;
+pub use rage_proto::cc::{RageCcMode, RageCcRegime, RageCcTelemetry};
 use rage_proto::frame::{
     MorphingStream, RageAddr, RageUdpDefragger, SessionAuthClaims,
     encode_rage_udp_datagrams_with_parity, encode_tcp_open_header, open_ack_token,
@@ -92,6 +93,7 @@ pub struct RageClientConfig {
     pub fec: bool,
     pub fec_parity: u8,
     pub morph: bool,
+    pub cc_mode: RageCcMode,
     pub up_bytes_per_sec: Option<u64>,
     pub down_bytes_per_sec: Option<u64>,
     pub extra_roots: Vec<CertificateDer<'static>>,
@@ -195,6 +197,14 @@ impl RageClientConfig {
             Some(_) => parsed.query_bool(&["morph"]),
             None => true,
         };
+        let cc_mode = match parsed.query_str(&["cc", "cc_mode", "cc_override"]) {
+            Some(raw) => RageCcMode::parse(raw).ok_or_else(|| {
+                OutboundError::Uri(format!(
+                    "unsupported rage cc `{raw}` (expected `prob` or `legacy`)"
+                ))
+            })?,
+            None => RageCcMode::Prob,
+        };
 
         let (up_bytes_per_sec, down_bytes_per_sec) = parse_rage_bw_pair(&parsed)?;
 
@@ -223,6 +233,7 @@ impl RageClientConfig {
             fec,
             fec_parity,
             morph,
+            cc_mode,
             up_bytes_per_sec,
             down_bytes_per_sec,
             extra_roots: Vec::new(),
@@ -239,16 +250,15 @@ impl RageClientConfig {
 fn parse_rage_bw_pair(
     parsed: &ParsedProxyUri,
 ) -> Result<(Option<u64>, Option<u64>), OutboundError> {
-    if let (Some(up_s), Some(down_s)) = (
-        parsed.query_str(&["upmbps", "up_mbps", "maxTx", "max_tx"]),
-        parsed.query_str(&["downmbps", "down_mbps", "maxRx", "max_rx"]),
-    ) {
-        return Ok((
-            Some(parse_rate_to_bytes_per_sec(up_s)?),
-            Some(parse_rate_to_bytes_per_sec(down_s)?),
-        ));
-    }
-    Ok((None, None))
+    let up = match parsed.query_str(&["upmbps", "up_mbps", "maxTx", "max_tx"]) {
+        Some(up_s) => Some(parse_rate_to_bytes_per_sec(up_s)?),
+        None => None,
+    };
+    let down = match parsed.query_str(&["downmbps", "down_mbps", "maxRx", "max_rx"]) {
+        Some(down_s) => Some(parse_rate_to_bytes_per_sec(down_s)?),
+        None => None,
+    };
+    Ok((up, down))
 }
 
 struct WritePoller {
@@ -384,6 +394,7 @@ struct RageQuicSession {
     udp_enabled: bool,
     fec_parity: u8,
     morph: bool,
+    cc_telemetry: Arc<RageCcTelemetry>,
     udp_sessions: RageUdpTxMap,
     next_udp_sid: AtomicU32,
     next_udp_pid: AtomicU16,
@@ -461,6 +472,19 @@ impl RageDialer {
         RageCarrierKind::from_u8(self.active_carrier.load(Ordering::Acquire))
     }
 
+    pub fn cc_mode(&self) -> RageCcMode {
+        self.cfg.cc_mode
+    }
+
+    pub async fn active_cc_telemetry(&self) -> Option<Arc<RageCcTelemetry>> {
+        self.state
+            .lock()
+            .await
+            .quic
+            .as_ref()
+            .map(|q| Arc::clone(&q.cc_telemetry))
+    }
+
     /// Explicitly drops the current QUIC session (useful for fault-injection testing and reconnect).
     pub async fn force_quic_reset(&self) {
         let mut st = self.state.lock().await;
@@ -481,13 +505,25 @@ impl RageDialer {
         if let Ok(ip) = self.cfg.server_host.parse::<IpAddr>() {
             return Ok(ip);
         }
-        let target = format!("{}:{}", self.cfg.server_host, self.cfg.server_port);
-        let addr = lookup_host(&target)
-            .await
-            .map_err(|e| OutboundError::Io(format!("resolve rage host: {e}")))?
-            .next()
-            .ok_or_else(|| OutboundError::Io("no addresses resolved for rage host".to_owned()))?;
-        Ok(addr.ip())
+        let addrs: Vec<SocketAddr> =
+            lookup_host((self.cfg.server_host.as_str(), self.cfg.server_port))
+                .await
+                .map_err(|e| {
+                    OutboundError::Io(format!("resolve rage host `{}`: {e}", self.cfg.server_host))
+                })?
+                .collect();
+        addrs
+            .iter()
+            .copied()
+            .find(SocketAddr::is_ipv4)
+            .or_else(|| addrs.first().copied())
+            .map(|a| a.ip())
+            .ok_or_else(|| {
+                OutboundError::Io(format!(
+                    "no addresses resolved for rage host `{}`",
+                    self.cfg.server_host
+                ))
+            })
     }
 
     async fn connect_quic(&self) -> Result<Arc<RageQuicSession>, OutboundError> {
@@ -524,6 +560,9 @@ impl RageDialer {
         let mut transport = TransportConfig::default();
         transport.datagram_receive_buffer_size(Some(2 * 1024 * 1024));
         transport.datagram_send_buffer_size(2 * 1024 * 1024);
+        transport.stream_receive_window(VarInt::from_u32(8 * 1024 * 1024));
+        transport.receive_window(VarInt::from_u32(16 * 1024 * 1024));
+        transport.send_window(16 * 1024 * 1024);
         if self.cfg.tcp_fallback {
             let idle_dur = (self.cfg.quic_timeout * 4)
                 .clamp(Duration::from_millis(1200), Duration::from_secs(6));
@@ -541,10 +580,13 @@ impl RageDialer {
         let mut mtu_cfg = MtuDiscoveryConfig::default();
         mtu_cfg.upper_bound(RAGE_MAX_QUIC_MTU);
         transport.mtu_discovery_config(Some(mtu_cfg));
-        transport.congestion_controller_factory(Arc::new(RageCcConfig::new(
-            self.cfg.up_bytes_per_sec.unwrap_or(0),
-            true,
-        )));
+        let cc_telemetry = Arc::new(RageCcTelemetry::new());
+        let max_fec_parity = if self.cfg.fec { self.cfg.fec_parity } else { 0 };
+        transport.congestion_controller_factory(Arc::new(
+            RageCcConfig::new(self.cfg.up_bytes_per_sec.unwrap_or(0), true)
+                .with_mode(self.cfg.cc_mode)
+                .with_telemetry(Arc::clone(&cc_telemetry), max_fec_parity),
+        ));
 
         let mut client_cfg = QuinnClientConfig::new(Arc::clone(&self.quic_crypto));
         client_cfg.transport_config(Arc::new(transport));
@@ -667,6 +709,7 @@ impl RageDialer {
             udp_enabled,
             fec_parity: if fec { self.cfg.fec_parity } else { 0 },
             morph,
+            cc_telemetry,
             udp_sessions,
             next_udp_sid: AtomicU32::new(1),
             next_udp_pid: AtomicU16::new(1),
@@ -1125,6 +1168,15 @@ impl Drop for RageQuicUdpSession {
     }
 }
 
+#[inline]
+fn effective_quic_fec_parity(max_fec_parity: u8, telemetry: &RageCcTelemetry) -> u8 {
+    if max_fec_parity == 0 || telemetry.regime() != RageCcRegime::ExogenousLoss {
+        0
+    } else {
+        telemetry.recommended_fec(max_fec_parity)
+    }
+}
+
 impl UdpRelaySession for RageQuicUdpSession {
     fn send_to<'a>(
         &'a self,
@@ -1147,13 +1199,15 @@ impl UdpRelaySession for RageQuicUdpSession {
                 .unwrap_or(1100)
                 .saturating_sub(64)
                 .max(256);
+            let eff_parity =
+                effective_quic_fec_parity(self.session.fec_parity, &self.session.cc_telemetry);
             let pkts = encode_rage_udp_datagrams_with_parity(
                 self.session_id,
                 pid,
                 send_addr.as_ref(),
                 payload,
                 max_frag,
-                self.session.fec_parity,
+                eff_parity,
             );
             for pkt in pkts {
                 self.session
@@ -1676,5 +1730,89 @@ impl UdpRelaySession for RageResilientUdpSession {
                 .await
                 .ok_or_else(|| OutboundError::Io("rage resilient UDP session closed".to_owned()))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn must_parse(uri: &str) -> RageClientConfig {
+        RageClientConfig::parse_uri("test", uri)
+            .unwrap_or_else(|e| panic!("unexpected URI parse error for `{uri}`: {e}"))
+    }
+
+    #[test]
+    fn parse_uri_cc_mode_defaults_aliases_and_rejects_invalid() {
+        let def = must_parse("rage://secret@127.0.0.1:443/");
+        assert_eq!(def.cc_mode, RageCcMode::Prob);
+        assert!(def.fec);
+        assert_eq!(def.fec_parity, 2);
+
+        assert_eq!(
+            must_parse("rage://secret@127.0.0.1:443/?cc=prob").cc_mode,
+            RageCcMode::Prob
+        );
+        assert_eq!(
+            must_parse("rage://secret@127.0.0.1:443/?cc=sscp-prob").cc_mode,
+            RageCcMode::Prob
+        );
+        assert_eq!(
+            must_parse("rage://secret@127.0.0.1:443/?cc=legacy").cc_mode,
+            RageCcMode::Legacy
+        );
+        assert_eq!(
+            must_parse("rage://secret@127.0.0.1:443/?cc_mode=legacy").cc_mode,
+            RageCcMode::Legacy
+        );
+        assert_eq!(
+            must_parse("rage://secret@127.0.0.1:443/?cc_override=legacy").cc_mode,
+            RageCcMode::Legacy
+        );
+
+        assert!(matches!(
+            RageClientConfig::parse_uri("bad", "rage://secret@127.0.0.1:443/?cc=brutal"),
+            Err(OutboundError::Uri(_))
+        ));
+        assert!(matches!(
+            RageClientConfig::parse_uri("bad", "rage://secret@127.0.0.1:443/?cc=unknown"),
+            Err(OutboundError::Uri(_))
+        ));
+    }
+
+    #[test]
+    fn parse_uri_bandwidth_and_fec_parity_clamping() {
+        let up_only = must_parse("rage://secret@127.0.0.1:443/?upmbps=100");
+        assert_eq!(up_only.up_bytes_per_sec, Some(12_500_000));
+        assert_eq!(up_only.down_bytes_per_sec, None);
+
+        let pair = must_parse("rage://secret@127.0.0.1:443/?upmbps=100&downmbps=500&fec_parity=9");
+        assert_eq!(pair.up_bytes_per_sec, Some(12_500_000));
+        assert_eq!(pair.down_bytes_per_sec, Some(62_500_000));
+        assert_eq!(pair.fec_parity, 4);
+
+        let fec_off = must_parse("rage://secret@127.0.0.1:443/?fec=false&fec_parity=3");
+        assert!(!fec_off.fec);
+        assert_eq!(fec_off.fec_parity, 3);
+    }
+
+    #[test]
+    fn effective_quic_fec_parity_respects_regime_and_cap() {
+        let tel = RageCcTelemetry::new();
+
+        tel.publish(RageCcRegime::ExogenousLoss, 3, 50_000, 100_000);
+        assert_eq!(effective_quic_fec_parity(0, &tel), 0);
+        assert_eq!(effective_quic_fec_parity(2, &tel), 2);
+        assert_eq!(effective_quic_fec_parity(4, &tel), 3);
+
+        for regime in [
+            RageCcRegime::Clean,
+            RageCcRegime::SelfQueue,
+            RageCcRegime::Policer,
+            RageCcRegime::Blackout,
+        ] {
+            tel.publish(regime, 3, 50_000, 800_000);
+            assert_eq!(effective_quic_fec_parity(4, &tel), 0);
+        }
     }
 }
