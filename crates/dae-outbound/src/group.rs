@@ -648,7 +648,7 @@ impl DialerGroup {
                 },
                 tcp_rtt,
             );
-            let now_tcp = tcp_rtt.is_some();
+            let now_tcp = member.is_alive(tcp_dim);
             if now_tcp != prev_tcp {
                 eprintln!(
                     "dae-rs: probe [{}] tcp4 -> {}",
@@ -671,7 +671,7 @@ impl DialerGroup {
                 },
                 udp_rtt,
             );
-            let now_udp = udp_rtt.is_some();
+            let now_udp = member.is_alive(udp_dim);
             if now_udp != prev_udp {
                 eprintln!(
                     "dae-rs: probe [{}] udp4 -> {}",

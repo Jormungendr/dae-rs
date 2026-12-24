@@ -31,7 +31,7 @@ pub use relay::{
     ResolvedFlowMeta, SPLICE_PIPE_BYTES, SockHashSessionGuard, TransparentUdpMeta, dial_direct_tcp,
     drain_ringbuf_events, get_socket_cookie, lookup_and_consume_handoff, lookup_flow_meta_arena,
     make_tuples_key, monotonic_now_ns, normalize_socket_addr, prune_stale_bpf_maps,
-    read_direct_stats, recv_transparent_udp, relay_bidirectional_64k, relay_tcp_splice_zerocopy,
+    enable_tcp_keepalive, read_direct_stats, recv_transparent_udp, relay_bidirectional_64k, relay_tcp_splice_zerocopy,
     set_udp_gro_enabled,
 };
 pub use tcx::{

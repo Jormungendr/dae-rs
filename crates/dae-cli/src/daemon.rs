@@ -22,7 +22,7 @@ use dae_control::{
     RoutingEpochManager, SockHashSessionGuard, check_host_kernel_baseline,
     detect_default_wan_interfaces, dial_direct_tcp, drain_ringbuf_events, get_socket_cookie,
     inspect_interface, lookup_and_consume_handoff, make_tuples_key, monotonic_now_ns,
-    normalize_socket_addr, prune_stale_bpf_maps, recv_transparent_udp, relay_bidirectional_64k,
+    normalize_socket_addr, prune_stale_bpf_maps, recv_transparent_udp, enable_tcp_keepalive, relay_bidirectional_64k,
     relay_tcp_splice_zerocopy, set_outbound_connectivity,
 };
 use dae_dns::{
@@ -572,6 +572,7 @@ fn spawn_tproxy_tcp_accept_loop(
             match listener.accept().await {
                 Ok((stream, raw_peer)) => {
                     let _ = stream.set_nodelay(true);
+                    enable_tcp_keepalive(&stream);
                     let st = Arc::clone(&state);
                     let sf = Arc::clone(&sniff_failures);
                     tokio::spawn(async move {

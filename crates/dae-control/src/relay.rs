@@ -18,7 +18,7 @@ use dae_abi::{
     TrackedRedirectEntry, TuplesKey,
 };
 use rustix::pipe::{PipeFlags, SpliceFlags, fcntl_setpipe_size, pipe_with, splice};
-use tokio::io::{AsyncRead, AsyncWrite, Interest, copy_bidirectional_with_sizes};
+use tokio::io::{AsyncRead, AsyncWrite, Interest};
 use tokio::net::{TcpStream, UdpSocket as TokioUdpSocket};
 
 use crate::ControlError;
@@ -27,6 +27,8 @@ use crate::netns::set_sockopt_int;
 
 /// `64 KiB` (`2 * 32,768` bytes): integer multiple of AnyTLS's `32 KiB` max frame payload.
 pub const RELAY_BUFFER_BYTES: usize = 64 * 1024;
+/// Maximum wait for the reverse direction to send EOF after one side half-closes.
+pub const HALF_CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 /// `256 KiB` zero-copy kernel pipe capacity for Tier-2 `splice(2)` TCP forwarding.
 pub const SPLICE_PIPE_BYTES: usize = 256 * 1024;
 /// Linux `IPPROTO_MPTCP` (`262`).
@@ -358,14 +360,68 @@ impl Drop for SockHashSessionGuard {
     }
 }
 
-/// Tier-3 `64 KiB` aligned bidirectional stream relay (optimal for `AnyTLS` `32 KiB` max frames,
-/// `Hysteria2` QUIC streams, and fallback draining alongside `SockHashSessionGuard`).
+/// Enables TCP keepalive (`idle=60s`, `interval=10s`, `count=3`) so vanished LAN/remote peers
+/// cannot hold accepted `daens` sockets and relay buffers open forever.
+pub fn enable_tcp_keepalive(stream: &TcpStream) {
+    let fd = stream.as_raw_fd();
+    let _ = set_sockopt_int(fd, libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1);
+    let _ = set_sockopt_int(fd, libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, 60);
+    let _ = set_sockopt_int(fd, libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, 10);
+    let _ = set_sockopt_int(fd, libc::IPPROTO_TCP, libc::TCP_KEEPCNT, 3);
+}
+
+/// Tier-3 `64 KiB` aligned bidirectional stream relay with a `60s` half-close grace timeout
+/// so silent/dropped peers cannot leak tasks, `daens` sockets, or `128 KiB` copy buffers indefinitely.
 pub async fn relay_bidirectional_64k<A, B>(a: &mut A, b: &mut B) -> io::Result<(u64, u64)>
 where
     A: AsyncRead + AsyncWrite + Unpin + ?Sized,
     B: AsyncRead + AsyncWrite + Unpin + ?Sized,
 {
-    copy_bidirectional_with_sizes(a, b, RELAY_BUFFER_BYTES, RELAY_BUFFER_BYTES).await
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let (mut ar, mut aw) = tokio::io::split(a);
+    let (mut br, mut bw) = tokio::io::split(b);
+    let mut a_to_b = Box::pin(async move {
+        let mut buf = vec![0u8; RELAY_BUFFER_BYTES];
+        let mut total = 0u64;
+        loop {
+            let n = ar.read(&mut buf).await?;
+            if n == 0 {
+                let _ = bw.shutdown().await;
+                return Ok::<u64, io::Error>(total);
+            }
+            bw.write_all(&buf[..n]).await?;
+            total += n as u64;
+        }
+    });
+    let mut b_to_a = Box::pin(async move {
+        let mut buf = vec![0u8; RELAY_BUFFER_BYTES];
+        let mut total = 0u64;
+        loop {
+            let n = br.read(&mut buf).await?;
+            if n == 0 {
+                let _ = aw.shutdown().await;
+                return Ok::<u64, io::Error>(total);
+            }
+            aw.write_all(&buf[..n]).await?;
+            total += n as u64;
+        }
+    });
+    tokio::select! {
+        r1 = &mut a_to_b => {
+            let n1 = r1?;
+            let n2 = tokio::time::timeout(HALF_CLOSE_TIMEOUT, &mut b_to_a)
+                .await
+                .unwrap_or(Ok(0))?;
+            Ok((n1, n2))
+        }
+        r2 = &mut b_to_a => {
+            let n2 = r2?;
+            let n1 = tokio::time::timeout(HALF_CLOSE_TIMEOUT, &mut a_to_b)
+                .await
+                .unwrap_or(Ok(0))?;
+            Ok((n1, n2))
+        }
+    }
 }
 
 /// Tier-2 Linux `splice(2)` zero-copy bidirectional TCP relay using two `256 KiB` non-blocking kernel pipes.

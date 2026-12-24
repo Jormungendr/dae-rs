@@ -6,7 +6,7 @@
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -16,7 +16,7 @@ use rustc_hash::FxHashMap;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream, UdpSocket, lookup_host};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, Notify, mpsc};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use crate::types::{
@@ -262,7 +262,7 @@ struct MultiplexedSession {
     tx: mpsc::Sender<OutFrame>,
     streams: Arc<Mutex<FxHashMap<u32, mpsc::Sender<io::Result<Bytes>>>>>,
     next_stream_id: AtomicU32,
-    closed: std::sync::atomic::AtomicBool,
+    closed: Arc<AtomicBool>,
 }
 
 impl MultiplexedSession {
@@ -331,9 +331,11 @@ impl Drop for AnyTlsMuxStream {
                 payload: Bytes::new(),
             });
         }
-        let map = Arc::clone(&self.streams_map);
-        let sid = self.stream_id;
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        if let Ok(mut guard) = self.streams_map.try_lock() {
+            guard.remove(&self.stream_id);
+        } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let map = Arc::clone(&self.streams_map);
+            let sid = self.stream_id;
             handle.spawn(async move {
                 map.lock().await.remove(&sid);
             });
@@ -406,11 +408,19 @@ impl AsyncWrite for AnyTlsMuxStream {
     fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if !self.sent_fin {
             self.sent_fin = true;
-            let _ = self.out_tx.try_send(OutFrame::Raw {
+            let fin = OutFrame::Raw {
                 cmd: CMD_FIN,
                 stream_id: self.stream_id,
                 payload: Bytes::new(),
-            });
+            };
+            if let Err(mpsc::error::TrySendError::Full(frame)) = self.out_tx.try_send(fin)
+                && let Ok(handle) = tokio::runtime::Handle::try_current()
+            {
+                let tx = self.out_tx.clone();
+                handle.spawn(async move {
+                    let _ = tx.send(frame).await;
+                });
+            }
         }
         Poll::Ready(Ok(()))
     }
@@ -532,25 +542,42 @@ impl AnyTlsDialer {
         let (tx, mut rx) = mpsc::channel::<OutFrame>(256);
         let streams: Arc<Mutex<FxHashMap<u32, mpsc::Sender<io::Result<Bytes>>>>> =
             Arc::new(Mutex::new(FxHashMap::default()));
+        let closed = Arc::new(AtomicBool::new(false));
+        let close_notify = Arc::new(Notify::new());
+        let weak_ctrl_tx = tx.downgrade();
         let session = Arc::new(MultiplexedSession {
-            tx: tx.clone(),
+            tx,
             streams: Arc::clone(&streams),
             next_stream_id: AtomicU32::new(1),
-            closed: std::sync::atomic::AtomicBool::new(false),
+            closed: Arc::clone(&closed),
         });
 
-        // Writer task with packet-index `PaddingScheme` waste-frame injection.
+        // Writer task: must NOT hold `Arc<MultiplexedSession>` or a strong `mpsc::Sender`,
+        // otherwise `rx.recv()` hangs forever after peer FIN and leaks the TCP socket in CLOSE_WAIT.
         let scheme_wr = Arc::clone(&self.padding_scheme);
-        let sess_wr = Arc::clone(&session);
+        let closed_wr = Arc::clone(&closed);
+        let notify_wr = Arc::clone(&close_notify);
+        let streams_wr = Arc::clone(&streams);
         tokio::spawn(async move {
             let mut pkt_idx = 1u32;
             let mut out_buf = Vec::with_capacity(ANYTLS_MAX_FRAME_PAYLOAD_BYTES + 1024);
-            while let Some(OutFrame::Raw {
-                cmd,
-                stream_id,
-                payload,
-            }) = rx.recv().await
-            {
+            loop {
+                if closed_wr.load(Ordering::Acquire) {
+                    break;
+                }
+                let frame = tokio::select! {
+                    biased;
+                    _ = notify_wr.notified() => break,
+                    msg = rx.recv() => match msg {
+                        Some(f) => f,
+                        None => break,
+                    },
+                };
+                let OutFrame::Raw {
+                    cmd,
+                    stream_id,
+                    payload,
+                } = frame;
                 out_buf.clear();
                 push_anytls_frame(&mut out_buf, cmd, stream_id, &payload);
 
@@ -585,38 +612,58 @@ impl AnyTlsDialer {
                     break;
                 }
             }
-            sess_wr.closed.store(true, Ordering::Release);
+            closed_wr.store(true, Ordering::Release);
+            notify_wr.notify_waiters();
+            streams_wr.lock().await.clear();
+            let _ = wr.shutdown().await;
         });
 
-        // Reader task demultiplexing incoming AnyTLS frames.
+        // Reader task demultiplexing incoming AnyTLS frames (holds only `WeakSender`).
         let scheme_rd = Arc::clone(&self.padding_scheme);
-        let sess_rd = Arc::clone(&session);
-        let ctrl_tx = tx;
+        let closed_rd = Arc::clone(&closed);
+        let notify_rd = Arc::clone(&close_notify);
         tokio::spawn(async move {
             let mut hdr = [0u8; 7];
             loop {
-                if rd.read_exact(&mut hdr).await.is_err() {
+                if closed_rd.load(Ordering::Acquire) {
+                    break;
+                }
+                let read_hdr = tokio::select! {
+                    biased;
+                    _ = notify_rd.notified() => break,
+                    res = rd.read_exact(&mut hdr) => res,
+                };
+                if read_hdr.is_err() {
                     break;
                 }
                 let cmd = hdr[0];
                 let sid = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]);
                 let dlen = u16::from_be_bytes([hdr[5], hdr[6]]) as usize;
                 let mut data = BytesMut::zeroed(dlen);
-                if dlen > 0 && rd.read_exact(&mut data).await.is_err() {
-                    break;
+                if dlen > 0 {
+                    let read_body = tokio::select! {
+                        biased;
+                        _ = notify_rd.notified() => break,
+                        res = rd.read_exact(&mut data) => res,
+                    };
+                    if read_body.is_err() {
+                        break;
+                    }
                 }
                 let payload = data.freeze();
 
                 match cmd {
                     CMD_WASTE | CMD_SYNACK | CMD_HEART_RESPONSE => {}
                     CMD_HEART_REQUEST => {
-                        let _ = ctrl_tx
-                            .send(OutFrame::Raw {
-                                cmd: CMD_HEART_RESPONSE,
-                                stream_id: sid,
-                                payload,
-                            })
-                            .await;
+                        if let Some(tx_up) = weak_ctrl_tx.upgrade() {
+                            let _ = tx_up
+                                .send(OutFrame::Raw {
+                                    cmd: CMD_HEART_RESPONSE,
+                                    stream_id: sid,
+                                    payload,
+                                })
+                                .await;
+                        }
                     }
                     CMD_UPDATE_PADDING_SCHEME => {
                         if let Ok(text) = std::str::from_utf8(&payload)
@@ -640,7 +687,8 @@ impl AnyTlsDialer {
                     _ => {}
                 }
             }
-            sess_rd.closed.store(true, Ordering::Release);
+            closed_rd.store(true, Ordering::Release);
+            notify_rd.notify_waiters();
             streams.lock().await.clear();
         });
 
@@ -1101,5 +1149,58 @@ pub async fn resolve_dial_target_socket(target: &DialTarget) -> Result<SocketAdd
                 .next()
                 .ok_or_else(|| OutboundError::Io(format!("no IPs resolved for `{dom}`")))
         }
+    }
+}
+
+#[cfg(test)]
+mod leak_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn peer_fin_drops_session_and_exits_tasks_without_arc_cycle() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap_or_else(|e| panic!("bind: {e}"));
+        let addr = listener.local_addr().unwrap_or_else(|e| panic!("local_addr: {e}"));
+
+        // Minimal loopback pair using raw TcpStream to verify `handshake_session_over_io`
+        // releases all strong Arc references once the peer closes.
+        let (cert, key) = crate::generate_self_signed_p256_cert("leak.anytls.local")
+            .unwrap_or_else(|e| panic!("cert: {e}"));
+        let server_cfg = build_rustls_server_config(vec![cert.clone()], key, &[])
+            .unwrap_or_else(|e| panic!("server_cfg: {e}"));
+        let acceptor = TlsAcceptor::from(server_cfg);
+        let srv_task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap_or_else(|e| panic!("accept: {e}"));
+            let mut tls = acceptor.accept(tcp).await.unwrap_or_else(|e| panic!("tls accept: {e}"));
+            let mut buf = [0u8; 256];
+            let _ = tls.read(&mut buf).await;
+            let _ = tls.shutdown().await;
+            drop(tls);
+        });
+
+        let mut cfg = AnyTlsConfig::parse_uri(
+            "leak-test",
+            &format!("anytls://pw@{addr}/?sni=leak.anytls.local"),
+        )
+        .unwrap_or_else(|e| panic!("parse: {e}"));
+        cfg.extra_roots = vec![cert];
+        let dialer = AnyTlsDialer::new(cfg).unwrap_or_else(|e| panic!("dialer: {e}"));
+        let sess = dialer
+            .get_or_establish_session()
+            .await
+            .unwrap_or_else(|e| panic!("establish: {e}"));
+        let weak = Arc::downgrade(&sess);
+        drop(sess);
+        dialer.session_pool.lock().await.clear();
+
+        let _ = srv_task.await;
+        for _ in 0..50 {
+            if weak.upgrade().is_none() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("AnyTLS MultiplexedSession stayed alive after peer FIN (Arc/mpsc cycle leak!)");
     }
 }
